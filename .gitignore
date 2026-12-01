@@ -8,3 +8,5 @@ Cargo.lock
 .scratch
 .idea
 AGENTS.md
+/.agent_guide/
+/agent-skills/

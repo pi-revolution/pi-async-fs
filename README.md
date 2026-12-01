@@ -32,13 +32,22 @@
 
 ## 依赖
 
-基本依赖可以写为：
+使用当前源码（source code）时，将本库和 `pi_result` 0.2 分别放入 `pi-async-fs`
+和 `pi_result` 文件夹。在同级创建应用（application），并在其 `Cargo.toml` 中声明
+以下路径依赖（path dependencies）。
 
 ```toml
 [dependencies]
-pi_async_fs = "0.1.0"
-pi_result = "0.1.1"
+pi_async_fs = { path = "../pi-async-fs" }
+pi_result = { version = "0.2", path = "../pi_result" }
 ```
+
+使用注册表（registry）时，选择已依赖 `pi_result 0.2` 的 `pi_async_fs` 发行版
+（release），并同步更新应用（application）的锁文件（lockfile）。直接使用
+`pi_result::Result`、`pi_result::Error` 或 `pi_result::ErrorKind` 时，应用
+（application）和 `pi_async_fs` 需要解析（resolve）到版本（version）和来源（source）
+都相同的 `pi_result`。这样可以直接匹配错误分类（error kind），或用 `?` 把错误传给
+返回 `pi_result::Result` 的函数（function）。
 
 若调用方需要使用本文的 `BytesMut` 或 Stream 扩展示例，再直接加入对应依赖：
 
