@@ -102,6 +102,14 @@ impl BoundedBlockingFacility {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
+        Ok(self.submit(operation)?.await)
+    }
+
+    fn submit<F, T>(&self, operation: F) -> pi_result::Result<blocking::Task<T>>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
         let permit = self.permits
             .try_acquire_arc()
             .ok_or(BlockingFacilitySaturated {
@@ -109,12 +117,11 @@ impl BoundedBlockingFacility {
             })
             .into_classified_error()?;
         Ok(blocking::unblock(move || {
-            // 许可必须由真实同步闭包拥有；外层 Future 在提交后被丢弃时，
-            // `blocking` 仍会完成该闭包，容量也必须继续反映这项在途工作。
+            // 只要实际闭包仍在执行，丢弃等待的 Future 就不能提前归还许可。
+            // 尚未开始的任务可被任务句柄的析构取消，分离句柄则会保留排队工作。
             let _permit = permit;
             operation()
-        })
-        .await)
+        }))
     }
 
     async fn run_with_input<I, F, T>(
@@ -152,8 +159,8 @@ impl BoundedBlockingFacility {
 // 非等待地准入一项拥有全部输入和输出的同步工作。
 //
 // 返回 Future 从未轮询时不会取得许可或提交闭包。容量已满时不会执行
-// `operation`，而是返回 `ResourceExhausted`；成功提交后，许可由同步闭包
-// 持有到真实完成，外层 Future 取消不会提前释放。
+// `operation`，而是返回 `ResourceExhausted`。丢弃等待者可以取消还在排队的任务。
+// 工作实际开始后，同步闭包持有许可直到结束。
 pub(crate) async fn unblock<F, T>(operation: F) -> pi_result::Result<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -167,6 +174,19 @@ where
         })
         .run(operation)
         .await
+}
+
+// 使用同一容量提交一次同步工作，返回可以分离的任务句柄。调用方决定取消等待后
+// 排队的工作是否保留。已经执行的工作始终由同步闭包持有容量直到结束。
+#[cfg(any(target_os = "linux", windows))]
+pub(crate) fn submit<F, T>(operation: F) -> pi_result::Result<blocking::Task<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    BLOCKING_FACILITY
+        .get_or_init(|| BoundedBlockingFacility::new(DEFAULT_MAX_BLOCKING_WORK_IN_FLIGHT))
+        .submit(operation)
 }
 
 // 执行本身已经返回统一 `pi_result` 的同步工作，并把设施准入错误与操作错误

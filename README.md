@@ -18,6 +18,7 @@
 - 严格创建目录、递归创建目录层级、严格创建文件；
 - 进程内安全删除文件或空目录，以及显式的未协调删除；
 - 严格不替换改名和严格不替换复制；
+- 对已同步内容的本地普通文件进行[同目录持久改名](#readme-durable-rename)；
 - 固定窗口随机读取、固定窗口顺序读取和有上限的增长式读取；
 - 严格文件尾部追加、全文件覆盖和只允许缩短的截断；
 - 指定非空半开范围的只读或读写内存映射（MMAP）；
@@ -77,7 +78,7 @@ cargo tree -e features -i pi_share
 2. `FileIo` 操作已经打开的文件，负责读取、追加、覆盖、截断、映射和刷新；
 3. `FileAccessMode` 在打开或创建时为资源指定唯一角色；
 4. 同一文件需要不同角色时，分别打开多个独立、不可克隆的文件资源；
-5. 完成写入后，需要何种持久性保证由调用方通过显式刷新表达。
+5. 写入完成后，用显式刷新确认内容。需要在异常重启后恢复同目录新名称时，再使用持久改名。
 
 `LocalFileNamespace::new()` 返回轻量、可克隆且 `Send + Sync` 的本地 namespace
 入口。同一进程中它的所有实例和克隆遵守相同的公开协调语义。`LocalFile` 是拥有型
@@ -281,6 +282,7 @@ pub trait DetachableWriteBuffer: AsRef<[u8]> + Sized {
 | `RemoveFailure` | 删除失败 | 返回错误和删除状态证据 |
 | `RenameCommitEvidence` | 改名提交证据 | 表达名称切换未提交、已提交或未知 |
 | `RenameFailure` | 改名失败 | 返回错误和改名提交证据 |
+| `DurableRenameFailure` | 持久改名失败 | 返回原始错误和改名提交证据，调用方据此核对名称状态 |
 | `CopyTargetEvidence` | 复制目标发布证据 | 表达最终目标确定未发布，或发布状态未知及对应内容长度 |
 | `CopyStagingEvidence` | 复制临时资产证据 | 表达本操作未创建、已清理、已知仍存在或状态未知 |
 | `CopyOutcome` | 复制成功结果 | 保存成功发布内容的字节长度 |
@@ -510,6 +512,7 @@ async fn namespace_lifecycle(
 | `CreateDirectoriesFailure<L>` | `new`、`error`、`confirmed_created`、`uncertain_targets`、`into_parts` | 借用或取回递归创建的错误及两组位置清单 |
 | `RemoveFailure` | `new`、`error`、`target_evidence`、`into_parts` | 借用或取回删除错误和目标证据 |
 | `RenameFailure` | `new`、`error`、`commit_evidence`、`into_parts` | 借用或取回改名错误和提交证据 |
+| `DurableRenameFailure` | `error`、`commit_evidence`、`into_parts` | 借用或取回持久改名错误和提交证据，拆解顺序为错误、证据 |
 | `CopyOutcome` | `new`、`content_byte_len` | 构造成功值或读取已发布内容长度 |
 | `CopyFailure` | `new`、`error`、`target_evidence`、`staging_evidence`、`into_parts` | 借用或取回复制错误及两类状态证据 |
 | `ReadMmapHandle` | `range`、`len`、`as_bytes` | 查询逻辑范围和长度，或借用只读映射字节 |
@@ -677,7 +680,7 @@ async fn walk_two_levels(
 | 扫描开始前已创建的旧流，或扫描期间还有并发名称变更 | 可能观察不同时刻的条目；重新扫描不能代替业务层的一致性协调 |
 | Windows 已接受删除，但相关旧资源尚未释放 | 删除可能尚待最终完成，名称可能暂时仍被观察到或不可用；不能将删除 `Ok` 解释为立即物理回收 |
 | `DirectoryEntry.file_type_hint` 或之前查询的元信息 | 只是取得时的观察，不是实时更新；需要当前元信息时重新调用 `metadata` |
-| 要求掉电或系统崩溃后名称变更仍然存在 | 与当前进程重新枚举不同；本库没有独立目录持久化接口，文件或映射 `flush` 不提供这项保证 |
+| 要求掉电或系统崩溃后同目录发布的目标名仍然存在 | 在支持的环境中先同步源内容，再等待[持久改名](#readme-durable-rename)成功。文件和映射刷新各自确认其内容 |
 | 网络共享、分布式或具有额外缓存一致性规则的文件系统 | 可见性还受该系统规则约束；不能把普通本地文件的结论外推到所有以 `PathBuf` 表示的位置 |
 
 `read_dir` 只枚举直接子项；`walk` 还受到深度上限、不跟随目录符号链接和目录
@@ -1034,6 +1037,97 @@ async fn copy_without_replacement(
 拒绝改名时返回错误；不会自动降级为复制后删除。默认改名不与已经打开的普通内容
 资源或活动映射建立额外互斥，平台对占用中的对象有额外限制时，以明确错误返回。
 
+<a id="readme-durable-rename"></a>
+
+### `LocalFileNamespace::rename_durable`
+
+用普通改名（rename）发布供运行中的读者访问的名称。若业务要在发布成功后回收旧文件，
+并且异常重启后仍需要用新名称恢复，应使用同目录持久改名（durable rename）。等待成功回执
+可能花费额外的存储同步时间。
+
+调用形式为 `namespace.rename_durable(directory, source_name, destination_name).await`。
+结果类型是 `pi_result::RawResult<(), DurableRenameFailure>`。例如传入 `logs`、`C.tmp`
+和 `C.log`，表示在 `logs` 中把普通文件 `C.tmp` 改名为 `C.log`。
+
+- 支持 Linux 的本地 ext4 和 Windows 的本地 NTFS。选择已存在且其自身和祖先目录的名称
+  都已保存的目录。相对目录按操作开始解析时的工作目录理解，当前目录可写成 `.`。
+  两个名称用 `OsStr` 传入。每个名称只能包含一级，且必须符合平台文件命名规则。
+- 调用前先刷新待发布文件的数据和必要元信息，例如等待
+  `FileIo::flush(FileFlushMode::DataAndMetadata)` 成功。发布期间保持目录路径、该路径
+  所经过的祖先目录、源名和文件内容稳定。目录、系统和设备必须兑现同步保证。
+- 目标必须不存在。不同文件可以竞争同一个目标名，只有一方可以发布。调用方须确保
+  其他参与者在发布期间不会把同一个源文件通过硬链接（hard link）或移动别名放到目标名下。
+  已纳入跨进程协调的源或目标继续遵守原有访问规则。所需权限或共享条件不满足时返回错误。
+- 目录项冲突返回 `Conflict`，阻塞工作容量已满时返回 `ResourceExhausted`。
+  两类准入拒绝均立即返回确定未改名的证据，由调用方决定何时重试。
+- `Ok(())` 确认新名称已经持久化。用新名称验证发布结果确实包含要退役的全部来源后，再
+  退役这些来源。文中的退役指改用 `.retired` 名称，便于恢复时区分该文件。
+- 如果得到 `Err` 或提前取消等待，保留能恢复业务的原文件。检查错误报告和
+  `RenameCommitEvidence`。`RenamedByOperation` 表示本次已发生名称切换，仍缺少持久化确认。
+  `Unknown` 表示名称切换可能已发生。两种情况都应检查当前名称、文件身份和实际内容，
+  确认恢复路线后再发起新的发布。正在运行的进程看到新名，只能据此确认当时可见。
+
+以下示例假设 `A.log` 和 `B.log` 已封存。`source_a` 与 `source_b` 分别是调用方已经核实的
+两份源文件的完整内容。调用方独占控制这批名称与内容，且两份预定的 `.retired` 名称为空位。
+这个示例适合内存中可容纳的小日志。大文件可在业务层逐块核实内容及来源范围。
+
+```no_run
+use std::ffi::OsStr;
+use std::path::Path;
+
+use pi_async_fs::{
+    FileAccessMode, FileFlushMode, FileIo, FileNamespace, LocalFileNamespace,
+    ReadTargetRegion, RenameCommitEvidence,
+};
+use pi_result::{ErrorKind, error_stack::Report};
+
+async fn publish_two_logs(
+    directory: &Path,
+    source_a: &[u8],
+    source_b: &[u8],
+) -> pi_result::Result<()> {
+    let namespace = LocalFileNamespace::new();
+    let expected = [source_a, source_b].concat();
+    let staging = directory.join("C.tmp");
+    let mut file = namespace.create_new(&staging, FileAccessMode::Append)
+        .await.map_err(|failure| failure.into_parts().0)?;
+    file.append(expected.as_slice()).await.map_err(|failure| failure.into_parts().0)?;
+    file.flush(FileFlushMode::DataAndMetadata).await?;
+    drop(file);
+
+    if let Err(failure) = namespace.rename_durable(
+        directory, OsStr::new("C.tmp"), OsStr::new("C.log"),
+    ).await {
+        let (error, evidence) = failure.into_parts();
+        if evidence == RenameCommitEvidence::RenamedByOperation {
+            eprintln!("The new name may be visible before durability is confirmed.");
+        }
+        eprintln!("Publication failed with {evidence}: {error:?}");
+        return Err(error); // A.log 和 B.log 保持可恢复。
+    }
+
+    let published = directory.join("C.log");
+    let reader = namespace.open(&published, FileAccessMode::Read).await?;
+    let mut observed = vec![0; expected.len()];
+    reader.read_exact_at(0, &mut observed, ReadTargetRegion::full()).await?;
+    if observed != expected
+        || namespace.metadata(&published).await?.byte_len != Some(expected.len() as u64)
+    {
+        return Err(Report::new(ErrorKind::Corrupted)); // 保留两份来源用于恢复。
+    }
+    drop(reader);
+
+    for (active, retired) in [("A.log", "A.log.retired"), ("B.log", "B.log.retired")] {
+        namespace.rename(&directory.join(active), &directory.join(retired))
+            .await.map_err(|failure| failure.into_parts().0)?;
+    }
+    Ok(())
+}
+```
+
+退役两个文件是两步。异常重启时可能看到一份活动名称和一份退役名称。先确定 `C.log`
+的内容完整且包含同一批来源，再决定继续退役哪些旧文件，以免将一份日志采用两次。
+
 ### 删除
 
 `remove_file` 和 `remove_dir` 是进程内安全入口：遇到本库已知的冲突资源或操作时
@@ -1303,7 +1397,7 @@ panic 处理正常错误。
 
 - 查询可以重复调用，但外部状态变化时结果可以不同；
 - 相同的全局配置值可以幂等重复设置；
-- `create_new`、`create_dir`、`append`、`rename` 和 `copy_new` 不是无条件幂等操作；
+- `create_new`、`create_dir`、`append`、`rename`、`rename_durable` 和 `copy_new` 不是无条件幂等操作；
 - `create_dir_all` 可能在失败前已经创建一部分目录；
 - 失败证据为 `Unknown` 时必须重新观察，不能假定原请求可安全重试；
 - 刷新可以重复请求，但每次只对调用时已经可见的相应修改建立保证。
@@ -1312,6 +1406,8 @@ panic 处理正常错误。
 普通文件使用 `FileIo::flush(FileFlushMode)`；映射修改使用
 `ReadWriteMmapHandle::flush()`。两类刷新都不承诺父目录名称变更已经同步，也不保证
 掉电、操作系统崩溃、失信存储控制器、介质损坏或硬件故障后的绝对存续。
+在受支持的文件系统和设备上，使用[同目录持久改名](#readme-durable-rename)确认已同步
+内容的文件已经以目标名持久发布。
 
 映射可以持续保留，追加数据后直接等待 `FileIo::flush`，不需要先解除只读
 或可写映射。普通文件刷新只与覆盖、截断等全文件破坏性操作互斥。

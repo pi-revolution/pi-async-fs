@@ -29,7 +29,7 @@ use std::io::{Read as _, SeekFrom, Write as _};
 use std::num::NonZeroUsize;
 #[cfg(windows)]
 use std::os::windows::io::AsHandle;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
     AtomicBool, AtomicU64, Ordering as AtomicOrdering,
@@ -50,15 +50,18 @@ use crate::open_admission_native::{CoordinationRootAnchor, OpenAdmissionKind};
 use crate::open_admission_state::OpenAdmissionState;
 use crate::{
     AvailableSpace, BufferFailure, CopyFailure, CopyOutcome,
-    CopyStagingEvidence, CopyTargetEvidence,
-    CreateDirectoriesFailure, CreateFailure, CrossProcessCreateSuccess,
-    DetachableWriteBuffer, DirectoryEntry, EntryName, FileAccessMode,
+    CopyStagingEvidence, CopyTargetEvidence, CreateDirectoriesFailure,
+    CreateFailure, CrossProcessCreateSuccess, DetachableWriteBuffer, DirectoryEntry,
+    DurableRenameFailure, EntryName, FileAccessMode,
     FileFlushMode, FileIo, FileMetadata, FileNamespace, FileTimes, FileType,
     GrowableReadBuffer, MmapRange, OverwriteFailure, PortablePermissions,
     ReadGrowthLimit, OverwriteTargetEvidence, ReadGrowthOutcome,
     ReadMmapHandle, ReadTargetRegion, ReadWriteMmapHandle, RemoveFailure,
     RenameFailure, WalkEntry, WalkOptions,
 };
+
+#[cfg(any(target_os = "linux", windows))]
+mod durable_rename;
 
 const FILE_REGISTRY_SHARDS: usize = 64;
 const NAMESPACE_ENTRY_REGISTRY_SHARDS: usize = 64;
@@ -6352,6 +6355,137 @@ fn supports_local_rename_type(metadata: &Metadata) -> bool {
     true
 }
 
+// 持久改名（durable rename）的闭包拥有路径和名称。
+// 先绑定实际目录，再按原有顺序预约源和目标。预约期间复核目录绑定与协议域，
+// 经平台完成改名及同步，最后先关闭目录资源再归还两项预约。调用者释放 Future
+// 不改变已提交闭包的职责。相关验证见 tests/local_rename_durable.rs。
+#[cfg(any(target_os = "linux", windows))]
+fn rename_durable_local_entry(
+    core: &'static LocalNamespaceCore,
+    directory: PathBuf,
+    source_name: OsString,
+    destination_name: OsString,
+    #[cfg(test)] before_releasing_directory: impl FnOnce(),
+) -> pi_result::RawResult<(), DurableRenameFailure> {
+    durable_rename::validate_names(&source_name, &destination_name)
+        .map_err(uncommitted_durable_rename)?;
+    // 先声明预约，退出时目录先关闭。遇到第二项预约失败也按此顺序释放。
+    let mut reservations = NamespaceEntryReservations { reservations: Vec::new() };
+    let directory = durable_rename::Directory::open(&directory).map_err(uncommitted_durable_rename)?;
+    let key = |name: &OsStr| {
+        #[cfg(target_os = "linux")]
+        let name = NamespaceEntryName { native: name.to_owned() };
+        #[cfg(windows)]
+        let name = {
+            use std::os::windows::ffi::OsStrExt;
+            NamespaceEntryName {
+                units: name.encode_wide().collect(),
+                case_sensitive: directory.case_sensitive(),
+            }
+        };
+        NamespaceEntryKey { parent_identity: directory.identity().clone(), name }
+    };
+
+    let mut keys = [key(&source_name), key(&destination_name)];
+    if keys[0].is_equivalent_to(&keys[1]) {
+        return Err(uncommitted_durable_rename(pi_result::error_stack::Report::new(
+            pi_result::ErrorKind::InvalidInput,
+        )));
+    }
+    keys.sort_unstable_by(NamespaceEntryKey::cmp_for_lock_order);
+    reservations.reservations.reserve_exact(keys.len());
+    for key in keys {
+        let id = core.allocate_resource_id().map_err(uncommitted_durable_rename)?;
+        let reservation = core.namespace_entries.try_reserve(key, id)
+            .map_err(uncommitted_durable_rename)?;
+        reservations.reservations.push(reservation);
+    }
+
+    directory.verify_identity().map_err(uncommitted_durable_rename)?;
+    reject_persisted_cross_process_domain(&directory.path().join(&source_name))
+        .map_err(uncommitted_durable_rename)?;
+    reject_persisted_cross_process_domain(&directory.path().join(&destination_name))
+        .map_err(uncommitted_durable_rename)?;
+    // 测试只控制实际平台调用与资源释放之间的顺序，系统结果由生产路径返回。
+    #[cfg(test)]
+    {
+        let result = directory.rename(&source_name, &destination_name);
+        before_releasing_directory();
+        result
+    }
+    #[cfg(not(test))]
+    directory.rename(&source_name, &destination_name)
+}
+
+fn uncommitted_durable_rename(error: pi_result::Error) -> DurableRenameFailure {
+    DurableRenameFailure::new(error, crate::RenameCommitEvidence::NotRenamedByOperation)
+}
+
+#[cfg(all(test, any(target_os = "linux", windows)))]
+mod durable_rename_lifecycle_tests {
+    use super::*;
+    use futures_lite::future::block_on;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    // 真实改名后暂缓释放。从取消等待到实际完成，源与目标仍拒绝新的冲突操作。
+    // 一个阻塞线程有意停在完成边界，至少需要另一工作线程执行竞争请求。
+    fn test_cancelled_wait_retains_both_name_reservations_until_actual_completion() {
+        let temporary = tempfile::tempdir().expect("supported local test directory");
+        let root = temporary.path();
+        let namespace = LocalFileNamespace::new();
+        let (source, destination, standby) = ("source", "destination", "standby");
+        for (name, data) in [(source, b"published".as_slice()), (standby, b"standby".as_slice())] {
+            let mut file = std::fs::File::create_new(root.join(name)).unwrap();
+            file.write_all(data).unwrap();
+            file.sync_all().unwrap();
+        }
+
+        let core = namespace.core;
+        let directory = root.to_path_buf();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let (finished_tx, finished_rx) = mpsc::sync_channel(1);
+        let wait = Duration::from_secs(10);
+        let task = bounded_blocking::submit(move || {
+            let result = rename_durable_local_entry(
+                core, directory, source.into(), destination.into(), || {
+                    ready_tx.send(()).expect("the native request has returned");
+                    release_rx.recv_timeout(wait).expect("release the real completion");
+                },
+            );
+            finished_tx.send(result).expect("observe the real completion");
+        }).expect("admit durable rename");
+        let waiter = DetachOnDrop::new(task);
+        ready_rx.recv_timeout(wait).expect("wait until both reservations are held");
+        drop(waiter);
+
+        let conflicts = [source, destination].map(|name| {
+            block_on(namespace.rename_durable(root, OsStr::new(standby), OsStr::new(name)))
+        });
+        release_tx.send(()).expect("continue with the normal resource release");
+        finished_rx.recv_timeout(wait).expect("observe completion after releasing both names")
+            .expect("the actual platform operation succeeded");
+
+        for conflict in conflicts {
+            let failure = conflict.expect_err("the admitted operation still holds this name");
+            assert_eq!(failure.error().current_context(), &pi_result::ErrorKind::Conflict);
+            assert_eq!(failure.commit_evidence(), &crate::RenameCommitEvidence::NotRenamedByOperation);
+        }
+        assert_eq!(std::fs::read(root.join(destination)).unwrap(), b"published");
+        assert_eq!(std::fs::read(root.join(standby)).unwrap(), b"standby");
+        let existing = block_on(namespace.rename_durable(
+            root, OsStr::new(standby), OsStr::new(destination),
+        )).expect_err("the released destination is occupied by the published file");
+        assert_eq!(existing.error().current_context(), &pi_result::ErrorKind::AlreadyExists);
+        assert_eq!(existing.commit_evidence(), &crate::RenameCommitEvidence::NotRenamedByOperation);
+        block_on(namespace.rename_durable(root, OsStr::new(standby), OsStr::new(source)))
+            .expect("the retired source name is available after completion");
+        assert_eq!(std::fs::read(root.join(source)).unwrap(), b"standby");
+    }
+}
+
 async fn rename_local_entry(
     core: &'static LocalNamespaceCore,
     source: PathBuf,
@@ -6914,6 +7048,89 @@ impl LocalFileNamespace {
     pub fn new() -> Self {
         Self {
             core: LOCAL_NAMESPACE_CORE.get_or_init(LocalNamespaceCore::new),
+        }
+    }
+
+    // 首次轮询取得自有入参，仅提交一次受容量限制的同步闭包。
+    // 准入错误是已知未改名。已提交的工作保持全部资源直到真正结束。
+    /// 将一个本地普通文件改为同目录下的新名字，并确认新名称已经持久化。
+    ///
+    /// `directory` 指定已经存在且持久化的目录。相对路径在开始解析时以当时的
+    /// 工作目录为准。可以用 `.` 指定当前目录，空目录路径无效。`source_name`
+    /// 与 `destination_name` 是两个单级原生文件名，例如 `C.tmp` 和 `C.log`。
+    /// 空名称、`.`、`..`、目录分隔符、路径前缀和 NUL 无效。Windows 另拒绝设备名、
+    /// 数据流及尾随点或空格。源必须是普通文件，目标必须不存在，包括已有的别名。
+    ///
+    /// 在调用前同步源文件数据和必要元信息，例如等待
+    /// [`FileIo::flush`] 使用 [`FileFlushMode::DataAndMetadata`] 完成。发布期间保持
+    /// 目录路径及其祖先路径、源名称和内容稳定。调用方须确保其他参与者不会通过
+    /// 硬链接或移动别名，把同一个源文件绑定到目标名。不同文件可以竞争同一空目标。
+    /// 当前支持 Linux 的本地 ext4 和 Windows 的本地 NTFS。目录与设备必须兑现
+    /// 文件系统的同步保证。
+    ///
+    /// `Ok(())` 确认本次原子改名的目标名称已经持久化。文件内容仍以调用前已确认
+    /// 的同步为准。错误包含原始诊断与改名提交证据。改名可能已发生，重试前须
+    /// 核对两个名称和文件身份。失败和取消后保留可恢复的原始文件。
+    ///
+    /// 目录项冲突返回 `Conflict`，阻塞工作容量已满时返回 `ResourceExhausted`。
+    /// 两类准入拒绝均立即返回确定未改名的证据，何时重试由调用方决定。
+    ///
+    /// 调用借用命名空间与三个参数。返回的异步任务可以跨线程移动，并在调用方的
+    /// 执行器上等待。从未轮询的任务没有文件副作用。提交后取消等待时，实际改名
+    /// 和持久化仍可能完成。完成时间受存储同步影响，同一请求成功后再次调用一般
+    /// 会因原名称已消失而失败。
+    ///
+    /// # 示例
+    ///
+    /// ```no_run
+    /// use std::ffi::OsStr;
+    /// use std::path::Path;
+    /// use pi_async_fs::{DurableRenameFailure, LocalFileNamespace};
+    ///
+    /// // 目录已持久化，C.tmp 的内容已同步。成功后还需核对来源覆盖范围，再退役旧文件。
+    /// async fn publish(
+    ///     namespace: &LocalFileNamespace,
+    ///     directory: &Path,
+    /// ) -> pi_result::RawResult<(), DurableRenameFailure> {
+    ///     namespace
+    ///         .rename_durable(directory, OsStr::new("C.tmp"), OsStr::new("C.log"))
+    ///         .await
+    /// }
+    /// ```
+    #[allow(clippy::manual_async_fn)]
+    pub fn rename_durable<'a>(
+        &'a self,
+        directory: &'a Path,
+        source_name: &'a OsStr,
+        destination_name: &'a OsStr,
+    ) -> impl Future<Output = pi_result::RawResult<(), DurableRenameFailure>>
+           + Send
+           + 'a {
+        async move {
+            #[cfg(any(target_os = "linux", windows))]
+            {
+                let core = self.core;
+                let directory = directory.to_path_buf();
+                let source_name = source_name.to_owned();
+                let destination_name = destination_name.to_owned();
+                let task = bounded_blocking::submit(move || {
+                    rename_durable_local_entry(
+                        core, directory, source_name, destination_name,
+                        #[cfg(test)]
+                        || {},
+                    )
+                })
+                .map_err(uncommitted_durable_rename)?;
+                // 取消等待不能取消已经排队的闭包。分离同一任务即可，无需再提交工作。
+                DetachOnDrop::new(task).await
+            }
+            #[cfg(not(any(target_os = "linux", windows)))]
+            {
+                let _ = (self, directory, source_name, destination_name);
+                Err(uncommitted_durable_rename(pi_result::error_stack::Report::new(
+                    pi_result::ErrorKind::Unsupported,
+                )))
+            }
         }
     }
 }

@@ -173,6 +173,74 @@ fn append_record(worker: u8, index: usize) -> Vec<u8> {
     record
 }
 
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+// 子进程准备就绪后使用公开入口与另一个进程争用同一个初始为空的发布名。
+fn test_helper_race_durable_rename_in_child_process() {
+    if std::env::var(CHILD_CASE).as_deref() != Ok("durable-rename-race") {
+        return;
+    }
+    let source = required_path(TARGET_PATH);
+    std::fs::write(required_path(READY_PATH), b"ready").unwrap();
+    wait_for_path(&required_path(RELEASE_PATH), "durable rename start signal");
+    let namespace = LocalFileNamespace::new();
+    match block_on(namespace.rename_durable(
+        source.parent().unwrap(), source.file_name().unwrap(), std::ffi::OsStr::new("published"),
+    )) {
+        Ok(()) => println!("durable-rename-winner"),
+        Err(failure) => {
+            assert_eq!(failure.error().current_context(), &ErrorKind::AlreadyExists);
+            assert_eq!(failure.commit_evidence(), &pi_async_fs::RenameCommitEvidence::NotRenamedByOperation);
+            println!("durable-rename-collision");
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+// 不同进程不共享进程内条目预约。核对真实文件系统只接受一个完整结果。
+fn test_cross_process_durable_rename_preserves_the_winner_and_losing_source() {
+    let temporary = tempfile::tempdir().expect("real test directory");
+    let root = temporary.path();
+    let left = root.join("left");
+    let right = root.join("right");
+    for (path, bytes) in [(&left, b"left".as_slice()), (&right, b"right".as_slice())] {
+        use std::io::Write as _;
+        let mut file = std::fs::File::create_new(path).unwrap();
+        file.write_all(bytes).unwrap();
+        file.sync_all().unwrap();
+    }
+    let start = root.join("start");
+    let left_ready = root.join("left-ready");
+    let right_ready = root.join("right-ready");
+    let left_worker = spawn_current_test(
+        "test_helper_race_durable_rename_in_child_process", "durable-rename-race", &left, &left_ready, &start,
+    );
+    let right_worker = spawn_current_test(
+        "test_helper_race_durable_rename_in_child_process", "durable-rename-race", &right, &right_ready, &start,
+    );
+    wait_for_path(&left_ready, "left child ready");
+    wait_for_path(&right_ready, "right child ready");
+    assert!(!root.join("published").exists());
+    std::fs::write(start, b"start both workers").unwrap();
+
+    let left = (left, b"left".as_slice(), left_worker.wait_with_output().unwrap());
+    let right = (right, b"right".as_slice(), right_worker.wait_with_output().unwrap());
+    let published = std::fs::read(root.join("published")).expect("one published file");
+    assert!(published == b"left" || published == b"right");
+    for (source, bytes, output) in [left, right] {
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if published == bytes {
+            assert!(stdout.contains("durable-rename-winner"), "{stdout}");
+            assert!(!source.exists());
+        } else {
+            assert!(stdout.contains("durable-rename-collision"), "{stdout}");
+            assert_eq!(std::fs::read(source).unwrap(), bytes);
+        }
+    }
+}
+
 #[test]
 // 子进程夹具：持有协调式只读或可写映射直到父进程释放；可写分支同时通过
 // 真实映射与文件刷新建立完成证据，全部等待有截止，不模拟协调或刷新逻辑。

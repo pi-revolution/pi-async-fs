@@ -14,9 +14,8 @@ use pi_result::Error;
 //
 // # 作用与使用位置
 //
-// 本类型只用于 [`crate::FileNamespace::rename`] 的普通失败分支。受支持的
-// backend 必须把 source 名称解除和 destination 名称建立作为一个不可分割
-// 的 namespace 提交；证据因此描述整个改名，而不是允许两个绑定分别报告。
+// 普通改名和持久改名的失败分支共享本证据。平台必须把解除源名称和建立目标名称
+// 作为一个原子操作。证据记录本次操作是否改变了两个名称的绑定。
 //
 // 它不表示 locator 当前状态，也不证明底层文件内容、目录树或远端对象版本
 // 没有随后变化。调用方在未知结果后必须重新查询两个位置，并在需要时核验
@@ -262,5 +261,51 @@ impl fmt::Display for RenameFailure {
             "{}; commit: {}",
             self.error, self.commit_evidence
         )
+    }
+}
+
+/// 同目录持久改名失败时的原始诊断与改名提交证据。
+///
+/// 由 [`crate::LocalFileNamespace::rename_durable`] 返回。所有失败均表示本次
+/// 调用未确认目标名称的持久性。即使证据是 [`RenameCommitEvidence::RenamedByOperation`]，
+/// 调用方仍应保留可恢复的原始文件，直到取得持久化确认或完成恢复核验。
+///
+/// 证据描述本次操作的历史。此值可跨线程传递，不拥有源、目标或文件资源。
+#[derive(Debug)]
+pub struct DurableRenameFailure {
+    // 保留持久改名（durable rename）失败时的原始诊断。
+    error: Error,
+    // 改名提交证据（rename commit evidence）只记录本次名称切换。
+    commit_evidence: RenameCommitEvidence,
+}
+
+impl DurableRenameFailure {
+    // 生产者按已发生的操作选证据，原始错误报告完整移入本值。
+    pub(crate) fn new(error: Error, commit_evidence: RenameCommitEvidence) -> Self {
+        Self { error, commit_evidence }
+    }
+
+    /// 借用此次失败的原始诊断报告。此操作为常数成本，且不执行文件操作。
+    #[must_use]
+    pub fn error(&self) -> &Error {
+        &self.error
+    }
+
+    /// 借用此次改名的提交证据。它只表示是否由本次调用更改过名称。
+    #[must_use]
+    pub fn commit_evidence(&self) -> &RenameCommitEvidence {
+        &self.commit_evidence
+    }
+
+    /// 消费失败值，依次取回原始诊断与改名证据。两者均按值返回。
+    #[must_use]
+    pub fn into_parts(self) -> (Error, RenameCommitEvidence) {
+        (self.error, self.commit_evidence)
+    }
+}
+
+impl fmt::Display for DurableRenameFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}; commit: {}", self.error, self.commit_evidence)
     }
 }

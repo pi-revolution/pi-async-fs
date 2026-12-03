@@ -71,7 +71,7 @@ pub use namespace::{BoxDirectoryStream, BoxWalkStream, FileNamespace};
 pub use overwrite::{OverwriteFailure, OverwriteTargetEvidence};
 pub use read_growth::{ReadGrowthLimit, ReadGrowthLimitError, ReadGrowthOutcome};
 pub use read_target::{ReadTargetRegion, ReadTargetRegionError};
-pub use rename::{RenameCommitEvidence, RenameFailure};
+pub use rename::{DurableRenameFailure, RenameCommitEvidence, RenameFailure};
 pub use remove::{RemoveFailure, RemoveTargetEvidence};
 pub use transfer::{BufferFailure, TransferProgress};
 pub use unsupported_exclusive_owner::UnsupportedExclusiveFileOwner;

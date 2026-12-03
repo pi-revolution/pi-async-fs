@@ -227,6 +227,43 @@ fn test_persisted_authority_domain_rejects_ordinary_rename_source_and_target() {
     assert!(!managed_destination.exists());
 }
 
+#[cfg(any(target_os = "linux", windows))]
+#[test]
+// 持久改名也须保护已经协调的源和仍有协议记录的退役目标。
+fn test_persisted_authority_domain_rejects_durable_rename_source_and_target() {
+    use std::ffi::OsStr;
+
+    let temporary = tempfile::tempdir().expect("real test directory");
+    let root = temporary.path();
+    let namespace = LocalFileNamespace::new();
+    let managed = root.join("managed");
+    let plain = root.join("plain");
+    std::fs::write(&managed, b"managed payload").unwrap();
+    std::fs::write(&plain, b"plain payload").unwrap();
+
+    // SAFETY: 夹具独占该文件和目录。建立授权后，内容变更仅通过协调入口。
+    let authority = unsafe { block_on(namespace.establish_cross_process_authority(&managed)) }
+        .expect("establish persistent authority for the existing source");
+    let source_failure = block_on(namespace.rename_durable(
+        root, OsStr::new("managed"), OsStr::new("new"),
+    )).expect_err("managed source stays in its protocol domain");
+    assert_eq!(source_failure.error().current_context(), &ErrorKind::Conflict);
+    assert_eq!(source_failure.commit_evidence(), &RenameCommitEvidence::NotRenamedByOperation);
+    assert_eq!(std::fs::read(&managed).unwrap(), b"managed payload");
+    assert!(!root.join("new").exists());
+
+    block_on(namespace.remove_file_with_cross_process_authority(&authority))
+        .expect("retire the managed source while preserving its protocol record");
+    drop(authority);
+    let target_failure = block_on(namespace.rename_durable(
+        root, OsStr::new("plain"), OsStr::new("managed"),
+    )).expect_err("absence of a target does not end its managed domain");
+    assert_eq!(target_failure.error().current_context(), &ErrorKind::Conflict);
+    assert_eq!(target_failure.commit_evidence(), &RenameCommitEvidence::NotRenamedByOperation);
+    assert_eq!(std::fs::read(&plain).unwrap(), b"plain payload");
+    assert!(!managed.exists());
+}
+
 #[cfg(unix)]
 #[test]
 // 验证持久协议按底层文件身份覆盖硬链接别名，防止普通入口旁路访问。
