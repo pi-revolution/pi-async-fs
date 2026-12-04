@@ -5,7 +5,7 @@
 
 use futures_lite::future::block_on;
 use pi_async_fs::{
-    FileAccessMode, FileIo, FileNamespace, FileType, LocalFile,
+    FileAccessMode, FileIdentity, FileIo, FileNamespace, FileType, LocalFile,
     LocalFileNamespace,
 };
 use pi_result::ErrorKind;
@@ -315,6 +315,96 @@ fn test_local_file_byte_len_stays_bound_to_opened_object_after_rename() {
     assert_eq!(block_on(resource.byte_len()).unwrap(), 16);
     assert_eq!(std::fs::metadata(&original_path).unwrap().len(), 1);
     assert_eq!(std::fs::metadata(&renamed_path).unwrap().len(), 16);
+}
+
+// 用独立打开及真实硬链接检验 LocalFile::identity() 与文件对象绑定。
+// 字节相同的另一文件提供反例。
+#[test]
+fn test_local_file_identity_matches_independent_opens_and_hard_links() {
+    let directory = tempfile::tempdir().expect("应能建立真实临时目录");
+    let original_path = directory.path().join("original");
+    let alias_path = directory.path().join("alias");
+    let separate_path = directory.path().join("separate");
+    std::fs::write(&original_path, b"same-content").unwrap();
+    std::fs::hard_link(&original_path, &alias_path).unwrap();
+    std::fs::write(&separate_path, b"same-content").unwrap();
+    let namespace = LocalFileNamespace::new();
+
+    let original = block_on(namespace.open(&original_path, FileAccessMode::Read)).unwrap();
+    let reopened = block_on(namespace.open(&original_path, FileAccessMode::Read)).unwrap();
+    let alias = block_on(namespace.open(&alias_path, FileAccessMode::Read)).unwrap();
+    let separate = block_on(namespace.open(&separate_path, FileAccessMode::Read)).unwrap();
+    let identity: FileIdentity = original.identity();
+
+    assert_eq!(reopened.identity(), identity);
+    assert_eq!(alias.identity(), identity);
+    assert_ne!(separate.identity(), identity);
+}
+
+// 通过公开接口改名并在旧位置新建文件，验证 LocalFile::identity() 随原对象移动。
+#[test]
+fn test_local_file_identity_survives_rename_and_distinguishes_recreated_name() {
+    let directory = tempfile::tempdir().expect("应能建立真实临时目录");
+    let original_path = directory.path().join("original");
+    let renamed_path = directory.path().join("renamed");
+    std::fs::write(&original_path, b"original-content").unwrap();
+    let namespace = LocalFileNamespace::new();
+    let original = block_on(namespace.open(&original_path, FileAccessMode::Read)).unwrap();
+    let identity = original.identity();
+
+    block_on(namespace.rename(&original_path, &renamed_path)).unwrap();
+    let replacement = block_on(namespace.create_new(&original_path, FileAccessMode::Append))
+        .expect("应能在原路径新建文件");
+    let renamed = block_on(namespace.open(&renamed_path, FileAccessMode::Read)).unwrap();
+
+    assert_eq!(original.identity(), identity);
+    assert_eq!(renamed.identity(), identity);
+    assert_ne!(replacement.identity(), identity);
+}
+
+// 在线程间传递和共享 LocalFile::identity() 的返回值，再验证散列与排序的判等一致性。
+#[test]
+fn test_local_file_identity_is_a_thread_safe_collection_key() {
+    use std::collections::{BTreeSet, HashSet};
+
+    assert_clone_send_sync_static::<FileIdentity>();
+
+    let directory = tempfile::tempdir().expect("应能建立真实临时目录");
+    let first_path = directory.path().join("first");
+    let second_path = directory.path().join("second");
+    let namespace = LocalFileNamespace::new();
+    let first = block_on(namespace.create_new(&first_path, FileAccessMode::Append)).unwrap();
+    let second = block_on(namespace.create_new(&second_path, FileAccessMode::Append)).unwrap();
+
+    let identity = first.identity();
+    let moved = identity.clone();
+    let shared = &identity;
+    let file = &first;
+    let returned = std::thread::scope(|scope| {
+        scope
+            .spawn(move || {
+                assert_eq!(file.identity(), *shared);
+                assert_eq!(moved, *shared);
+                moved
+            })
+            .join()
+            .expect("身份值应能在另一线程中使用并返回")
+    });
+    let other = second.identity();
+
+    let hashed = HashSet::from([identity.clone(), returned.clone(), other.clone()]);
+    assert_eq!(hashed.len(), 2);
+    assert!(hashed.contains(&identity));
+    assert!(hashed.contains(&other));
+
+    let sorted = BTreeSet::from([identity.clone(), returned, other.clone()]);
+    assert_eq!(sorted.len(), 2);
+    assert!(sorted.contains(&identity));
+    assert!(sorted.contains(&other));
+    assert!(sorted.first().unwrap() < sorted.last().unwrap());
+
+    assert!(!format!("{identity:?}").is_empty());
+    assert!(!identity.to_string().is_empty());
 }
 
 // 验证普通 open 对缺失目标返回 NotFound、对目录返回 Unsupported，不自动

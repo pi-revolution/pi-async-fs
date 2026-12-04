@@ -129,6 +129,34 @@ async fn write_then_read(path: PathBuf) -> pi_result::Result<[u8; 5]> {
 }
 ```
 
+<a id="readme-file-identity"></a>
+
+## 比较本地文件对象身份
+
+对已打开或新建的 `LocalFile` 调用 `identity()`，可以取得独立持有的文件对象身份
+（`FileIdentity`）。同一文件的两次独立打开得到相等的身份，通过硬链接
+（hard link）打开也是如此。文件改名（rename）后，原句柄和按新名称打开的
+句柄仍得到相等的身份。只要改名后的原文件仍在，用旧名称新建的文件就有不同的身份。
+
+```rust
+use pi_async_fs::{FileIdentity, LocalFile};
+
+fn same_file(first: &LocalFile, second: &LocalFile) -> bool {
+    let identity: FileIdentity = first.identity();
+    identity == second.identity()
+}
+```
+
+`identity()` 同步完成，时间和额外空间均为常数级（`O(1)`）。调用无阻塞、
+文件输入输出、加锁、堆分配或文件状态变更。
+身份值可以低成本克隆（`Clone`）、跨线程传递和共享（`Send + Sync`），也可以
+作为散列集合（`HashSet`）或有序集合（`BTreeSet`）的键。
+`Debug` 和 `Display` 的输出适合诊断。
+
+在同一台机器上，用它比较同一个可提供稳定身份的本地文件系统实例内仍然存活的
+文件对象。需要让对象存续时，请保留对应的文件资源。文件对象销毁后，操作系统
+可能复用身份编号。排序只表达身份值的顺序。
+
 ## 公共类型总览
 
 ### 核心接口、适配器与异步流
@@ -139,6 +167,7 @@ async fn write_then_read(path: PathBuf) -> pi_result::Result<[u8; 5]> {
 | `FileIo` | 已打开文件输入输出接口 | 操作一个已经绑定访问角色的文件资源；包含 15 个异步方法，没有关联类型 |
 | `LocalFileNamespace` | 本地文件命名空间 | 内置的 `FileNamespace<Locator = PathBuf, File = LocalFile, ExclusiveOwner = ExclusiveFileOwner>` 适配器；可克隆、可跨线程共享 |
 | `LocalFile` | 本地文件资源 | 只能由 `LocalFileNamespace` 交付的不可克隆文件资源；满足 `FileIo + Send + Sync` |
+| `FileIdentity` | 文件对象身份 | 由 `LocalFile::identity()` 取得，用于比较存活的本地文件对象，可跨线程使用 |
 | `BoxDirectoryStream<'a, L>` | 装箱目录项流 | 默认的 `Send` 浅层目录流，每项为 `pi_result::Result<DirectoryEntry<L>>` |
 | `BoxWalkStream<'a, L>` | 装箱递归遍历流 | 默认的 `Send` 递归流，每项为 `pi_result::Result<WalkEntry<L>>` |
 
@@ -490,6 +519,7 @@ async fn namespace_lifecycle(
 | 类型或函数 | 公共成员 | 说明 |
 | --- | --- | --- |
 | `LocalFileNamespace` | `new()` | 取得本地 namespace；不打开文件，也不执行文件操作 |
+| `LocalFile` | `identity() -> FileIdentity` | 同步取得此资源关联的文件对象身份，可用于判等、散列和排序 |
 | `set_local_blocking_capacity` | `(NonZeroUsize) -> pi_result::Result<()>` | 设置进程级本地阻塞准入容量；相同值可重复设置，不同值冲突 |
 | `set_cross_process_coordination_root` | `(CrossProcessCoordinationRoot) -> pi_result::Result<()>` | 设置一次性跨进程协调根策略；不提供重置 |
 | `AvailableSpace` | `new`、`available_bytes` | 构造快照或读取其 `u64` 字节数 |

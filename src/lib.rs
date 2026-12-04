@@ -1,4 +1,5 @@
 #![doc = include_str!("../README.md")]
+#![doc(html_no_source)]
 
 #![feature(associated_type_defaults)]
 
@@ -60,6 +61,7 @@ pub use directory::{DirectoryEntry, EntryName};
 pub use cross_process_coordination::CrossProcessFileAuthority;
 pub use file_access::FileAccessMode;
 pub use file_flush::FileFlushMode;
+pub use file_identity::FileIdentity;
 pub use file_io::FileIo;
 pub use growable_read_buffer::GrowableReadBuffer;
 pub use locator::{FileLocator, RemoteLocator, RemoteLocatorError};

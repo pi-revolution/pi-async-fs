@@ -50,6 +50,30 @@ impl core::fmt::Display for StableFileIdentity {
     }
 }
 
+/// 已打开本地文件的文件对象身份值（file identity）。
+///
+/// 在同一台机器上，若两个存活的文件对象位于同一个可提供稳定身份的本地
+/// 文件系统实例内，可用相等性判断两者是否为同一对象。改名和硬链接保留对象身份。
+///
+/// 需要在比较过程中维持对象存续时，持有相应的文件资源。文件对象销毁后，
+/// 操作系统可能复用编号。克隆本值只复制身份信息。排序提供集合所需的全序，
+/// 调试及显示格式用于诊断。
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileIdentity(StableFileIdentity);
+
+impl FileIdentity {
+    // 从已采集的身份生成拥有型值，成本仅为固定字段的显式复制。
+    pub(crate) fn from_stable(identity: &StableFileIdentity) -> Self {
+        Self(identity.clone())
+    }
+}
+
+impl core::fmt::Display for FileIdentity {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Debug::fmt(self, formatter)
+    }
+}
+
 #[cfg(all(test, any(unix, windows)))]
 mod identity_value_tests {
     // 仅验证身份纯值给 crate 内调用方提供的基本能力，不调用查询/协议或文件操作。

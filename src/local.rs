@@ -45,7 +45,7 @@ use pi_result::InteropResultExt;
 use sha2::{Digest as _, Sha256};
 
 use crate::bounded_blocking;
-use crate::file_identity::StableFileIdentity;
+use crate::file_identity::{FileIdentity, StableFileIdentity};
 use crate::open_admission_native::{CoordinationRootAnchor, OpenAdmissionKind};
 use crate::open_admission_state::OpenAdmissionState;
 use crate::{
@@ -7273,6 +7273,20 @@ pub struct LocalFile {
 }
 
 impl LocalFile {
+    /// 返回此资源关联的本地文件对象身份。
+    ///
+    /// 重复调用得到相等的值。返回值可以独立持有、跨线程传递，并用于判等、
+    /// 散列或排序。身份可用于判等的范围及文件对象的存续要求见 [`FileIdentity`]。
+    ///
+    /// 本方法同步完成，时间与额外空间均为 `O(1)`。调用无阻塞、文件输入输出、
+    /// 加锁、堆分配或文件状态变更。
+    #[inline]
+    #[must_use]
+    pub fn identity(&self) -> FileIdentity {
+        // tests/local_namespace.rs 中的 test_local_file_identity_* 验证此入口。
+        FileIdentity::from_stable(&self.coordination.identity)
+    }
+
     fn cross_process_authority(
         &self,
     ) -> Option<Arc<CrossProcessAuthorityCore>> {
