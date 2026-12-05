@@ -27,6 +27,7 @@ use std::fs::{
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::{Read as _, SeekFrom, Write as _};
 use std::num::NonZeroUsize;
+use std::ops::Bound::Excluded;
 #[cfg(windows)]
 use std::os::windows::io::AsHandle;
 use std::ffi::{OsStr, OsString};
@@ -450,6 +451,13 @@ struct FileCoordinationData {
 enum MappingRangeState {
     Pending,
     Active(Option<ReadMappingShare>),
+    ReadGroup(Box<ReadMappingGroup>),
+}
+
+// 只在增长时分配。外层终点覆盖所有活动成员及至多一个待建图范围。
+struct ReadMappingGroup {
+    active: BTreeMap<u64, (u64, ReadMappingShare)>,
+    pending_id: Option<u64>,
 }
 
 struct ReadMappingShare {
@@ -465,7 +473,10 @@ struct MappingRangeRegistration {
 
 enum ReadMappingReservation {
     Existing(ReadMmapHandle),
-    Pending(PendingMappingLease),
+    Pending {
+        lease: PendingMappingLease,
+        protected_prefix: Option<ReadMmapHandle>,
+    },
 }
 
 struct ActiveMappingView {
@@ -1009,8 +1020,8 @@ impl FileCoordinationState {
         self.reserve_mapping(&mut data, start, end_exclusive)
     }
 
-    // 同一资源可直接取得完整建立的相同只读映射。精确复用与追加并存见
-    // tests/local_file_mmap.rs 与 tests/mmap_os_resource_release.rs。
+    // 精确复用仍限原资源。同起点且严格增长的只读范围走独立建图，
+    // 并在同一临界区检查右侧其它范围。测试见 mmap_os_resource_release.rs。
     fn try_reserve_read_mapping(
         self: &Arc<Self>,
         start: u64,
@@ -1026,26 +1037,42 @@ impl FileCoordinationState {
         if let Some((existing_start, registration)) =
             overlapping_mapping(&data.mapping_ranges, start, end_exclusive)
         {
-            let existing = match &registration.state {
-                MappingRangeState::Active(Some(share))
-                    if *existing_start == start
-                        && registration.end_exclusive == end_exclusive
-                        && share.resource_id == resource_id =>
-                {
-                    share.handle.upgrade()
+            if *existing_start == start {
+                if let Some(share) = registration.read_share(end_exclusive) {
+                    let existing = (share.resource_id == resource_id)
+                        .then(|| share.handle.upgrade()).flatten();
+                    // 确保取得的句柄在范围锁外交付。
+                    drop(data);
+                    return existing.map(ReadMappingReservation::Existing).ok_or_else(|| {
+                        pi_result::error_stack::Report::new(pi_result::ErrorKind::Conflict)
+                    });
                 }
-                _ => None,
-            };
-            // 先核对资源编号，拒绝请求就不会意外延长原映射的寿命。
-            // 成功取得的句柄随后在范围锁外交付。
-            drop(data);
-            return existing
-                .map(ReadMappingReservation::Existing)
-                .ok_or_else(|| {
-                    pi_result::error_stack::Report::new(
-                        pi_result::ErrorKind::Conflict,
-                    )
-                });
+                if end_exclusive > registration.end_exclusive
+                    && registration.read_share(registration.end_exclusive).is_some()
+                    && data.active_appends == 0
+                    && data.mapping_ranges.range((Excluded(start), Excluded(end_exclusive)))
+                        .next().is_none()
+                {
+                    let mapping_id = data.next_mapping_reservation_id()?;
+                    if let Some(prefix) = data.mapping_ranges.get_mut(&start)
+                        .and_then(|registration| registration.begin_read_growth(
+                            end_exclusive, mapping_id,
+                        ))
+                    {
+                        let pending = self.record_mapping_reservation(
+                            &mut data, start, end_exclusive, mapping_id,
+                        );
+                        drop(data);
+                        return Ok(ReadMappingReservation::Pending {
+                            lease: pending,
+                            protected_prefix: Some(prefix),
+                        });
+                    }
+                }
+            }
+            return Err(pi_result::error_stack::Report::new(
+                pi_result::ErrorKind::Conflict,
+            ));
         }
         // 复用已建立的范围等价于克隆，只有需要建立原生映射时才与追加互斥。
         if data.active_appends != 0 {
@@ -1054,7 +1081,10 @@ impl FileCoordinationState {
             ));
         }
         self.reserve_mapping(&mut data, start, end_exclusive)
-            .map(ReadMappingReservation::Pending)
+            .map(|lease| ReadMappingReservation::Pending {
+                lease,
+                protected_prefix: None,
+            })
     }
 
     fn reserve_mapping(
@@ -1063,21 +1093,7 @@ impl FileCoordinationState {
         start: u64,
         end_exclusive: u64,
     ) -> pi_result::Result<PendingMappingLease> {
-        let next_pending_count = data.pending_mappings
-            .checked_add(1)
-            .ok_or_else(|| {
-                pi_result::error_stack::Report::new(
-                    pi_result::ErrorKind::ResourceExhausted,
-                )
-            })?;
-        let mapping_id = data.next_mapping_id;
-        let next_mapping_id = data.next_mapping_id
-            .checked_add(1)
-            .ok_or_else(|| {
-                pi_result::error_stack::Report::new(
-                    pi_result::ErrorKind::ResourceExhausted,
-                )
-            })?;
+        let mapping_id = data.next_mapping_reservation_id()?;
         data.mapping_ranges.insert(
             start,
             MappingRangeRegistration {
@@ -1086,15 +1102,115 @@ impl FileCoordinationState {
                 state: MappingRangeState::Pending,
             },
         );
-        data.pending_mappings = next_pending_count;
-        data.next_mapping_id = next_mapping_id;
-        Ok(PendingMappingLease {
+        Ok(self.record_mapping_reservation(data, start, end_exclusive, mapping_id))
+    }
+
+    fn record_mapping_reservation(
+        self: &Arc<Self>,
+        data: &mut FileCoordinationData,
+        start: u64,
+        end_exclusive: u64,
+        mapping_id: u64,
+    ) -> PendingMappingLease {
+        data.pending_mappings += 1;
+        data.next_mapping_id += 1;
+        PendingMappingLease {
             coordination: Arc::clone(self),
             start,
             end_exclusive,
             mapping_id,
             active: true,
-        })
+        }
+    }
+}
+
+impl FileCoordinationData {
+    // 预先检查容量，调用方在同一个临界区提交计数和范围。
+    fn next_mapping_reservation_id(&self) -> pi_result::Result<u64> {
+        if self.pending_mappings == u64::MAX || self.next_mapping_id == u64::MAX {
+            return Err(pi_result::error_stack::Report::new(
+                pi_result::ErrorKind::ResourceExhausted,
+            ));
+        }
+        Ok(self.next_mapping_id)
+    }
+}
+
+impl MappingRangeRegistration {
+    fn read_share(&self, end_exclusive: u64) -> Option<&ReadMappingShare> {
+        match &self.state {
+            MappingRangeState::Active(Some(share)) if self.end_exclusive == end_exclusive => {
+                Some(share)
+            }
+            MappingRangeState::ReadGroup(group) => {
+                group.active.get(&end_exclusive).map(|(_, share)| share)
+            }
+            _ => None,
+        }
+    }
+
+    fn begin_read_growth(
+        &mut self,
+        end_exclusive: u64,
+        mapping_id: u64,
+    ) -> Option<ReadMmapHandle> {
+        let prefix = match &mut self.state {
+            MappingRangeState::Active(share) => {
+                let previous = share.take()?;
+                let Some(prefix) = previous.handle.upgrade() else {
+                    *share = Some(previous);
+                    return None;
+                };
+                self.state = MappingRangeState::ReadGroup(Box::new(ReadMappingGroup {
+                    active: BTreeMap::from([(self.end_exclusive, (self.mapping_id, previous))]),
+                    pending_id: Some(mapping_id),
+                }));
+                prefix
+            }
+            MappingRangeState::ReadGroup(group) if group.pending_id.is_none() => {
+                let (_, (_, previous)) = group.active.last_key_value()?;
+                let prefix = previous.handle.upgrade()?;
+                group.pending_id = Some(mapping_id);
+                prefix
+            }
+            _ => return None,
+        };
+        self.end_exclusive = end_exclusive;
+        Some(prefix)
+    }
+
+    fn is_pending(&self, end_exclusive: u64, mapping_id: u64) -> bool {
+        self.end_exclusive == end_exclusive && match &self.state {
+            MappingRangeState::Pending => self.mapping_id == mapping_id,
+            MappingRangeState::ReadGroup(group) => group.pending_id == Some(mapping_id),
+            MappingRangeState::Active(_) => false,
+        }
+    }
+
+    // 释放末端覆盖后以仍在使用的终点为准。单一成员恢复原表示。
+    // 返回 true 表示该起点下没有剩余成员或待建图。
+    fn shrink_read_group(&mut self) -> bool {
+        let MappingRangeState::ReadGroup(group) = &mut self.state else { return false; };
+        if group.pending_id.is_some() {
+            return false;
+        }
+        let Some((&end_exclusive, _)) = group.active.last_key_value() else { return true; };
+        self.end_exclusive = end_exclusive;
+        if group.active.len() == 1 {
+            let (_, (mapping_id, share)) = group.active.pop_last().unwrap();
+            self.mapping_id = mapping_id;
+            self.state = MappingRangeState::Active(Some(share));
+        }
+        false
+    }
+
+    fn release_group_member(&mut self, end_exclusive: u64, mapping_id: u64) -> bool {
+        let MappingRangeState::ReadGroup(group) = &mut self.state else { return false; };
+        if group.active.get(&end_exclusive).is_some_and(|(id, _)| *id == mapping_id) {
+            group.active.remove(&end_exclusive);
+            return self.shrink_read_group();
+        }
+        false
     }
 }
 
@@ -1463,6 +1579,7 @@ async fn acquire_cross_process_mapping_operation(
     coordination: &Arc<FileCoordinationState>,
     start: u64,
     end_exclusive: u64,
+    protected_prefix: Option<ReadMmapHandle>,
 ) -> pi_result::Result<CrossProcessMappingLease> {
     let active_owner = acquire_cross_process_operation_owner(authority, coordination).await?;
     let binding = authority.binding.clone();
@@ -1470,16 +1587,22 @@ async fn acquire_cross_process_mapping_operation(
         let content = try_lock_sidecar_shared(
             &binding.layout.stable_content_gate,
         )?;
-        let _append = try_lock_sidecar_exclusive(
+        let append = try_lock_sidecar_exclusive(
             &binding.layout.append_admission_gate,
         )?;
-        let _range = try_lock_sidecar_exclusive(
+        let range = try_lock_sidecar_exclusive(
             &binding.layout.range_admission_gate,
         )?;
+        // 增长时，已有只读句柄的活动记录排斥来自其它进程的前缀映射。
+        // 工作闭包拥有这个句柄，取消等待也不能在新记录生效前撤销该保护。
+        // 只对新增长的部分检查冲突，但按完整逻辑范围登记新映射。
+        let scan_start = protected_prefix.as_ref().map_or(start, |prefix| {
+            prefix.range().end_exclusive()
+        });
         scan_cross_process_leases(
             &binding,
             CrossProcessLeaseRequest::Mapping {
-                start,
+                start: scan_start,
                 end_exclusive,
             },
         )?;
@@ -1490,6 +1613,10 @@ async fn acquire_cross_process_mapping_operation(
                 end_exclusive,
             },
         )?;
+        // 新登记已覆盖整个范围，先还准入锁，再释放临时持有的前缀。
+        drop(range);
+        drop(append);
+        drop(protected_prefix);
         Ok::<_, pi_result::Error>((content, record))
     })
     .await?;
@@ -3327,39 +3454,36 @@ impl PendingMappingLease {
         read_share: Option<ReadMappingShare>,
     ) -> pi_result::Result<()> {
         let mut data = lock_unpoisoned(&self.coordination.data);
-        let is_current_pending = data.mapping_ranges
-            .get(&self.start)
-            .is_some_and(|registration| {
-                registration.mapping_id == self.mapping_id
-                    && registration.end_exclusive == self.end_exclusive
-                    && matches!(
-                        registration.state,
-                        MappingRangeState::Pending
-                    )
-            });
-        if !self.active
-            || !is_current_pending
-            || address_range_conflicts(
-                &data.active_mapping_views,
-                view_start,
-                view_end_exclusive,
-            )
-        {
+        let FileCoordinationData { mapping_ranges, active_mapping_views, pending_mappings, .. } =
+            &mut *data;
+        let Some(registration) = mapping_ranges.get_mut(&self.start).filter(|registration| {
+            self.active && registration.is_pending(self.end_exclusive, self.mapping_id)
+        }) else {
             return Err(pi_result::error_stack::Report::new(
                 pi_result::ErrorKind::Conflict,
             ));
+        };
+        if address_range_conflicts(active_mapping_views, view_start, view_end_exclusive) {
+            return Err(pi_result::error_stack::Report::new(pi_result::ErrorKind::Conflict));
         }
-        if let Some(registration) = data.mapping_ranges.get_mut(&self.start) {
+        if let MappingRangeState::ReadGroup(group) = &mut registration.state {
+            let share = read_share.ok_or_else(|| {
+                pi_result::error_stack::Report::new(pi_result::ErrorKind::InvalidState)
+            })?;
+            group.active.insert(self.end_exclusive, (self.mapping_id, share));
+            group.pending_id = None;
+            registration.shrink_read_group();
+        } else {
             registration.state = MappingRangeState::Active(read_share);
         }
-        data.active_mapping_views.insert(
+        active_mapping_views.insert(
             view_start,
             ActiveMappingView {
                 view_end_exclusive,
                 mapping_id: self.mapping_id,
             },
         );
-        data.pending_mappings -= 1;
+        *pending_mappings -= 1;
         self.active = false;
         Ok(())
     }
@@ -3378,17 +3502,21 @@ impl Drop for PendingMappingLease {
     fn drop(&mut self) {
         if self.active {
             let mut data = lock_unpoisoned(&self.coordination.data);
-            let is_current_pending = data.mapping_ranges
-                .get(&self.start)
-                .is_some_and(|registration| {
-                    registration.mapping_id == self.mapping_id
-                        && matches!(
-                            registration.state,
-                            MappingRangeState::Pending
-                        )
-                });
-            if is_current_pending {
-                data.mapping_ranges.remove(&self.start);
+            if let Some(registration) = data.mapping_ranges.get_mut(&self.start)
+                .filter(|registration| registration.is_pending(self.end_exclusive, self.mapping_id))
+            {
+                let remove_start = if let MappingRangeState::ReadGroup(group) =
+                    &mut registration.state
+                {
+                    // 失败或取消只撤销本次增长，保留原有成员。
+                    group.pending_id = None;
+                    registration.shrink_read_group()
+                } else {
+                    true
+                };
+                if remove_start {
+                    data.mapping_ranges.remove(&self.start);
+                }
                 data.pending_mappings -= 1;
             }
         }
@@ -3416,6 +3544,17 @@ impl Drop for MappingLease {
             });
         if is_current {
             data.mapping_ranges.remove(&self.start);
+        } else if let Some(view) = data.active_mapping_views.get(&self.view_start)
+            .filter(|view| view.mapping_id == self.mapping_id)
+        {
+            // 虚拟视图登记的长度等于逻辑长度。借它定位这个起点下的成员，
+            // 普通句柄及追加源的地址登记无需保存另一份范围。
+            let end_exclusive = self.start + (view.view_end_exclusive - self.view_start) as u64;
+            if data.mapping_ranges.get_mut(&self.start).is_some_and(|registration| {
+                registration.release_group_member(end_exclusive, self.mapping_id)
+            }) {
+                data.mapping_ranges.remove(&self.start);
+            }
         }
         let is_current_view = data.active_mapping_views
             .get(&self.view_start)
@@ -3443,7 +3582,8 @@ async fn finish_read_only_mapping(
         let mut options = memmap2::MmapOptions::new();
         options.offset(mapping_start).len(mapping_len);
         // SAFETY: 文件句柄由闭包独占拥有并覆盖整个同步建图调用；调用前已
-        // 冻结长度、预留非相交逻辑范围并阻止进程内破坏性操作。未协调公开
+        // 冻结长度并阻止进程内破坏性操作。相交部分只允许同起点只读增长，
+        // 既有字节依然没有可写访问者。未协调公开
         // 入口要求调用方另外保证所有进程外参与者不会破坏文件或映射范围。
         let result = unsafe { options.map(&file) };
         (file, result)
@@ -8164,7 +8304,7 @@ impl FileIo for LocalFile {
                 .try_reserve_read_mapping(start, end_exclusive, self.resource_id)?
             {
                 ReadMappingReservation::Existing(handle) => return Ok(handle),
-                ReadMappingReservation::Pending(lease) => lease,
+                ReadMappingReservation::Pending { lease, .. } => lease,
             };
             let mut file_guard = self.file.lock_arc().await;
             let file = file_guard.as_ref().ok_or_else(|| {
@@ -8233,15 +8373,17 @@ impl FileIo for LocalFile {
                 ));
             }
 
-            let pending_mapping = match self.coordination
+            let (pending_mapping, protected_prefix) = match self.coordination
                 .try_reserve_read_mapping(start, end_exclusive, self.resource_id)?
             {
                 // 原句柄已经持有当前资源的跨进程范围租约，复用不会新增持锁记录。
                 ReadMappingReservation::Existing(handle) => return Ok(handle),
-                ReadMappingReservation::Pending(lease) => lease,
+                ReadMappingReservation::Pending { lease, protected_prefix } => {
+                    (lease, protected_prefix)
+                }
             };
             let cross_process_mapping = acquire_cross_process_mapping_operation(
-                &authority, &self.coordination, start, end_exclusive,
+                &authority, &self.coordination, start, end_exclusive, protected_prefix,
             ).await?;
             let mut file_guard = self.file.lock_arc().await;
             let file = file_guard.as_ref().ok_or_else(|| {
@@ -8375,7 +8517,7 @@ impl FileIo for LocalFile {
             let pending_mapping = self.coordination
                 .try_reserve_mapping(start, end_exclusive)?;
             let cross_process_mapping = acquire_cross_process_mapping_operation(
-                &authority, &self.coordination, start, end_exclusive,
+                &authority, &self.coordination, start, end_exclusive, None,
             ).await?;
             let mut file_guard = self.file.lock_arc().await;
             let file = file_guard.as_ref().ok_or_else(|| {

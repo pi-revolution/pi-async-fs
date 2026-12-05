@@ -803,12 +803,15 @@ fn test_exact_read_only_mmap_reuses_native_view_during_append() {
             (first.join().unwrap(), last.join().unwrap())
         });
         let disjoint = block_on(future::poll_once(request(7, 9)));
+        let growth = block_on(future::poll_once(request(2, 9)));
         release.send(()).unwrap();
         block_on(worker);
         block_on(append).unwrap();
         let first = first.expect("重复取得已建立的映射无需等待阻塞线程").unwrap();
         let last = last.expect("另一线程也能直接取得已建立的映射").unwrap();
         let error = disjoint.expect("冲突需立即返回").unwrap_err();
+        assert_eq!(error.current_context(), &ErrorKind::Conflict);
+        let error = growth.expect("新建增长映射同样需要立即返回冲突").unwrap_err();
         assert_eq!(error.current_context(), &ErrorKind::Conflict);
         assert_eq!(first.as_bytes().as_ptr(), original.as_bytes().as_ptr());
         assert_eq!(last.as_bytes().as_ptr(), original.as_bytes().as_ptr());
@@ -828,6 +831,218 @@ fn test_exact_read_only_mmap_reuses_native_view_during_append() {
         witness.assert_released(&released);
         released.assert_empty_at_baseline(&baseline);
         wait_for_content_read(&reader, b"0123456789+tail");
+    }
+}
+
+/// 两个公开只读入口均应为同起点的严格增长建立独立视图。释放一个视图只
+/// 归还它的地址区间，较短的现存映射仍可精确复用。
+#[test]
+fn test_growing_read_only_mmap_creates_independent_native_views() {
+    let test_name = "test_growing_read_only_mmap_creates_independent_native_views";
+    if !enter_isolated_scenario(test_name) { return; }
+    let temporary = tempfile::tempdir().unwrap();
+    let namespace = LocalFileNamespace::new();
+    for coordinated in [false, true] {
+        let name = if coordinated { "growing-coordinated" } else { "growing-ordinary" };
+        let path = temporary.path().join(name);
+        let mut content = b"0123456789".repeat(120);
+        // 起止字节可独立识别，周期内容无法掩盖偏移或长度错误。
+        content[0] = b'A';
+        content[9] = b'B';
+        content[99] = b'C';
+        content[999] = b'D';
+        std::fs::write(&path, &content[..10]).unwrap();
+        let target = platform::Target::new(&path);
+        let authority = if coordinated {
+            // SAFETY: 测试独占目录，目标文件的活动访问均通过同一协调域。
+            Some(unsafe { block_on(namespace.establish_cross_process_authority(&path)) }.unwrap())
+        } else {
+            None
+        };
+        let open = |mode| match &authority {
+            Some(authority) => block_on(namespace.open_with_cross_process_authority(authority, mode)).unwrap(),
+            None => block_on(namespace.open(&path, mode)).unwrap(),
+        };
+        let mapper = open(FileAccessMode::ReadWriteMmap);
+        let peer = open(FileAccessMode::ReadMmap);
+        let mut appender = open(FileAccessMode::Append);
+        let short = map_with_mode(&mapper, 0, 10, false, coordinated).unwrap();
+        block_on(appender.append(content[10..].to_vec())).unwrap();
+        let medium = map_with_mode(&mapper, 0, 100, false, coordinated)
+            .expect("同起点增加结束位置应建立更大的独立只读映射");
+        let long = map_with_mode(&peer, 0, 1000, false, coordinated)
+            .expect("同一文件的另一个本地资源也应能增长只读范围");
+        let short_view = ViewWitness::new(short.as_bytes(), 0);
+        let medium_view = ViewWitness::new(medium.as_bytes(), 0);
+        let long_view = ViewWitness::new(long.as_bytes(), 0);
+        let snapshot = target.snapshot();
+        assert_eq!(snapshot.views.len(), 3);
+        short_view.assert_live(&snapshot);
+        medium_view.assert_live(&snapshot);
+        long_view.assert_live(&snapshot);
+        assert_eq!(short.as_bytes(), &content[..10]);
+        assert_eq!(medium.as_bytes(), &content[..100]);
+        assert_eq!(long.as_bytes(), &content[..1000]);
+        assert_ne!(short.as_bytes().as_ptr(), medium.as_bytes().as_ptr());
+        assert_ne!(medium.as_bytes().as_ptr(), long.as_bytes().as_ptr());
+        assert_ne!(long.as_bytes().as_ptr(), short.as_bytes().as_ptr());
+
+        let repeated = map_with_mode(&mapper, 0, 10, false, coordinated).unwrap();
+        assert_eq!(repeated.as_bytes().as_ptr(), short.as_bytes().as_ptr());
+        for (start, end) in [(0, 9), (0, 500), (5, 6), (3, 10), (7, 11), (9, 13)] {
+            let failure = map_with_mode(&mapper, start, end, false, coordinated).unwrap_err();
+            assert_eq!(failure.current_context(), &ErrorKind::Conflict);
+        }
+        let failure = map_with_mode(&mapper, 0, 1100, true, coordinated).unwrap_err();
+        assert_eq!(failure.current_context(), &ErrorKind::Conflict);
+        drop(medium);
+        let remaining = target.snapshot();
+        medium_view.assert_released(&remaining);
+        short_view.assert_live(&remaining);
+        long_view.assert_live(&remaining);
+        drop(long);
+        let remaining = target.snapshot();
+        long_view.assert_released(&remaining);
+        short_view.assert_live(&remaining);
+        let adjacent = map_with_mode(&mapper, 10, 100, true, coordinated)
+            .expect("较大映射释放后，仍存活的短映射只占用原来的范围");
+        assert_eq!(adjacent.as_bytes(), &content[10..100]);
+        let blocked_growth = map_with_mode(&mapper, 0, 20, false, coordinated).unwrap_err();
+        assert_eq!(blocked_growth.current_context(), &ErrorKind::Conflict);
+        drop(adjacent);
+        let grown = map_with_mode(&mapper, 0, 20, false, coordinated).unwrap();
+        assert_eq!(grown.as_bytes(), &content[..20]);
+        drop(grown);
+        drop(short);
+        short_view.assert_live(&target.snapshot());
+        drop(repeated);
+        short_view.assert_released(&target.snapshot());
+        assert!(target.snapshot().views.is_empty());
+
+        let writable = map_with_mode(&mapper, 0, 10, true, coordinated).unwrap();
+        let failure = map_with_mode(&mapper, 0, 100, false, coordinated).unwrap_err();
+        assert_eq!(failure.current_context(), &ErrorKind::Conflict);
+        let failure = map_with_mode(&mapper, 0, 100, true, coordinated).unwrap_err();
+        assert_eq!(failure.current_context(), &ErrorKind::Conflict);
+        assert_eq!(writable.as_bytes(), &content[..10]);
+    }
+}
+
+/// 两个只读入口使用同一套逻辑端点样本。每种请求顺序都保留已建立的
+/// 映射，检验拒绝、后续增长及释放能否独立。只比较调用方设置的范围。
+#[test]
+fn test_read_only_mmap_growth_range_boundaries_and_request_order() {
+    let test_name = "test_read_only_mmap_growth_range_boundaries_and_request_order";
+    if !enter_isolated_scenario(test_name) { return; }
+    let temporary = tempfile::tempdir().unwrap();
+    let namespace = LocalFileNamespace::new();
+    let content = b"0123456789abcdefghijklmnopqrstuv";
+    let eof = content.len() as u64;
+    for coordinated in [false, true] {
+        let name = if coordinated { "ranges-coordinated" } else { "ranges-ordinary" };
+        let path = temporary.path().join(name);
+        std::fs::write(&path, content).unwrap();
+        let mapper = if coordinated {
+            // SAFETY: 测试独占文件及协调位置，后续所有文件访问都经同一协调域。
+            let authority = unsafe { block_on(namespace.establish_cross_process_authority(&path)) }
+                .unwrap();
+            block_on(namespace.open_with_cross_process_authority(
+                &authority, FileAccessMode::ReadMmap,
+            )).unwrap()
+        } else {
+            block_on(namespace.open(&path, FileAccessMode::ReadMmap)).unwrap()
+        };
+        let request = |start, end| map_with_mode(&mapper, start, end, false, coordinated);
+
+        // 起点固定为 4，终点有六种顺序。成功的句柄一直持有到该顺序走完。
+        for sequence in [
+            [(5, true), (7, true), (10, true)],
+            [(5, true), (10, true), (7, false)],
+            [(7, true), (5, false), (10, true)],
+            [(7, true), (10, true), (5, false)],
+            [(10, true), (5, false), (7, false)],
+            [(10, true), (7, false), (5, false)],
+        ] {
+            let mut retained: Vec<TestMapping> = Vec::new();
+            for (end, allowed) in sequence {
+                let result = request(4, end);
+                if allowed {
+                    let view = result.unwrap_or_else(|error| {
+                        panic!("coordinated={coordinated}, {sequence:?}, [4, {end}): {error:?}")
+                    });
+                    assert_eq!(view.as_bytes(), &content[4..end as usize]);
+                    assert!(retained.iter().all(|prior| {
+                        prior.as_bytes().as_ptr() != view.as_bytes().as_ptr()
+                    }));
+                    retained.push(view);
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().current_context(), &ErrorKind::Conflict,
+                        "coordinated={coordinated}, {sequence:?}, [4, {end})",
+                    );
+                }
+            }
+        }
+
+        let first = request(4, 5).unwrap();
+        let left = request(0, 4).unwrap();
+        let right = request(10, 12).unwrap();
+        let grow = |end| {
+            let mapper = &mapper;
+            async move {
+                let range = MmapRange::new(4, end).unwrap();
+                if coordinated {
+                    mapper.map_read_only(range).await
+                } else {
+                    // SAFETY: 同一私有测试文件，无库外写入或长度变更。
+                    unsafe { mapper.map_read_only_uncoordinated(range).await }
+                }
+            }
+        };
+        // 让首个增长已经预留、但不能建立，再尝试更大的请求和已有精确请求。
+        let (release, occupied) = occupy_only_worker();
+        let mut growing = Box::pin(grow(7));
+        let first_poll = block_on(future::poll_once(growing.as_mut()));
+        let competing = block_on(future::poll_once(grow(10)));
+        let exact = block_on(future::poll_once(grow(5)));
+        drop(growing);
+        release.send(()).unwrap();
+        block_on(occupied);
+        assert!(first_poll.is_none());
+        assert_eq!(
+            competing.expect("同起点正增长时应立即冲突").unwrap_err().current_context(),
+            &ErrorKind::Conflict,
+        );
+        let exact = exact.expect("等待增长时仍可取得已建立的精确范围").unwrap();
+        assert_eq!(exact.as_bytes().as_ptr(), first.as_bytes().as_ptr());
+        drop(exact);
+
+        let touching = request(4, 10).expect("增长范围可以刚好接触右侧范围");
+        assert_eq!(touching.as_bytes(), &content[4..10]);
+        assert_eq!(left.as_bytes(), &content[..4]);
+        assert_eq!(right.as_bytes(), &content[10..12]);
+        let repeated = request(4, 5).unwrap();
+        assert_eq!(repeated.as_bytes().as_ptr(), first.as_bytes().as_ptr());
+        for (start, end) in [(4, 7), (4, 11), (1, 5), (2, 10), (3, 13), (5, 6), (5, 10), (9, 13)] {
+            assert_eq!(
+                request(start, end).unwrap_err().current_context(), &ErrorKind::Conflict,
+                "coordinated={coordinated}, [{start}, {end})",
+            );
+        }
+        drop(right);
+        let at_eof = request(4, eof).expect("新终点可等于文件长度");
+        assert_eq!(at_eof.as_bytes(), &content[4..]);
+        for (start, end) in [(4, eof + 1), (u64::MAX - 1, u64::MAX), (0, isize::MAX as u64 + 1)] {
+            assert_eq!(
+                request(start, end).unwrap_err().current_context(), &ErrorKind::InvalidInput,
+                "coordinated={coordinated}, [{start}, {end})",
+            );
+        }
+        drop(at_eof);
+        drop(touching);
+        let regrown = request(4, 7).expect("释放较长范围后可以按仍存活的终点增长");
+        assert_eq!(regrown.as_bytes(), &content[4..7]);
+        assert_eq!(first.as_bytes(), b"4");
     }
 }
 
@@ -1115,9 +1330,10 @@ fn test_cancelled_mapping_creation_cleans_undelivered_result_and_native_resource
     let mapper = block_on(namespace.open(&path, FileAccessMode::ReadWriteMmap)).unwrap();
     let reader = block_on(namespace.open(&path, FileAccessMode::Read)).unwrap();
     let target = platform::Target::new(&path);
-    for writable in [false, true] {
+    for (writable, growing) in [(false, false), (true, false), (false, true)] {
         for _ in 0..8 { drop(map_with_mode(&mapper, 2, 7, writable, false).unwrap()); }
         let baseline = target.snapshot();
+        let prefix = growing.then(|| map_read_only(&mapper, 2, 4));
         let create = || async {
             let range = MmapRange::new(2, 7).unwrap();
             // SAFETY: 独占夹具，没有库外修改；只控制实际执行池，不伪造产品状态。
@@ -1128,7 +1344,12 @@ fn test_cancelled_mapping_creation_cleans_undelivered_result_and_native_resource
             }
         };
         drop(create());
-        target.snapshot().assert_empty_at_baseline(&baseline);
+        if let Some(prefix) = &prefix {
+            ViewWitness::new(prefix.as_bytes(), 2).assert_live(&target.snapshot());
+            assert_eq!(target.snapshot().views.len(), 1);
+        } else {
+            target.snapshot().assert_empty_at_baseline(&baseline);
+        }
 
         let (release_metadata, metadata_worker) = occupy_only_worker();
         let wake = std::sync::Arc::new(ObservedWake(std::sync::atomic::AtomicBool::new(false)));
@@ -1154,6 +1375,7 @@ fn test_cancelled_mapping_creation_cleans_undelivered_result_and_native_resource
         let (release_mapping, mapping_worker) = occupy_only_worker();
         assert!(matches!(future.as_mut().poll(&mut context), Poll::Pending));
         drop(future);
+        drop(prefix);
         assert_content_read_conflicts(&reader);
         assert!(target.snapshot().views.is_empty(), "排队阶段原生图尚未建立");
         release_mapping.send(()).unwrap();

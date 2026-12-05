@@ -279,10 +279,16 @@ fn test_helper_hold_coordinated_mapping_in_child_process() {
         assert_eq!(mapping.as_bytes(), b"ABCDE");
         return;
     }
+    let prefix = block_on(resource.map_read_only(
+        MmapRange::new(2, 5).expect("测试范围应有效"),
+    ))
+    .expect("子进程应建立短只读映射");
     let first = block_on(resource.map_read_only(
         MmapRange::new(2, 7).expect("测试范围应有效"),
     ))
-    .expect("子进程应建立活动只读映射");
+    .expect("子进程应建立同起点增长的独立只读映射");
+    assert_ne!(first.as_bytes().as_ptr(), prefix.as_bytes().as_ptr());
+    drop(prefix);
     // 子进程释放首次取得的句柄，父进程观察跨进程保护是否仍由重复取得者持有。
     let mapping = block_on(resource.map_read_only(
         MmapRange::new(2, 7).expect("测试范围应有效"),
@@ -456,7 +462,7 @@ fn test_cross_process_mapping_conflict_matrix_and_lifecycle_removal() {
         FileAccessMode::ReadMmap,
     ))
     .expect("父进程应能打开独立映射资源");
-    for (start, end) in [(2, 7), (6, 9)] {
+    for (start, end) in [(2, 4), (2, 7), (2, 9), (6, 9)] {
         let overlap = block_on(mmap_resource.map_read_only(
             MmapRange::new(start, end).expect("测试范围应有效"),
         ))
@@ -468,6 +474,13 @@ fn test_cross_process_mapping_conflict_matrix_and_lifecycle_removal() {
     ))
     .expect("只接触端点而不相交的范围应能并存");
     assert_eq!(touching.as_bytes(), b"789");
+    let prefix = block_on(mmap_resource.map_read_only(MmapRange::new(0, 2).unwrap()))
+        .expect("子进程映射起点左侧的范围可以并存");
+    let overlap = block_on(mmap_resource.map_read_only(MmapRange::new(0, 4).unwrap()))
+        .expect_err("本地前缀可增长，但新增部分仍与子进程的活动范围冲突");
+    assert_eq!(overlap.current_context(), &ErrorKind::Conflict);
+    assert_eq!(prefix.as_bytes(), b"01");
+    drop(prefix);
     drop(touching);
     drop(mmap_resource);
 

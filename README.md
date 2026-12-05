@@ -825,9 +825,12 @@ async fn replace_then_shorten(path: PathBuf) -> pi_result::Result<()> {
 `MmapRange` 只接受非空半开区间 `[start, end)`。例如 `[0, 4096)` 包含偏移
 `0..=4095`；相邻范围 `[0, 4096)` 与 `[4096, 8192)` 不相交。
 
-- 同一文件可以同时存在任意数量的不相交映射；
+- 同一文件可以同时存在任意数量的不相交映射。
 - 同一个 `LocalFile` 可以重复取得已经建立的只读映射，起点和终点须完全相同。
-  每次返回一个独立持有的句柄，共享同一映射；其它相交请求立即返回冲突；
+  每次返回一个独立持有的句柄，共享同一映射。
+- 同一进程中，同一文件的只读映射可从相同起点向后增长。请求的终点须大于该起点
+  下仍存活的最大终点，每次成功建立一份独立映射。文件按已打开的文件对象识别，
+  两次打开同一文件得到的资源可以参与增长。其它相交请求立即返回 `Conflict`。
 - 活动映射与同文件普通读取、覆盖、截断和安全删除互斥；
 - 已经建立的只读/可写映射可以与严格尾部追加及普通文件刷新并存；
 - 正在执行追加时可以重复取得上述已有只读映射；新建映射仍与追加互斥；
@@ -842,42 +845,112 @@ async fn replace_then_shorten(path: PathBuf) -> pi_result::Result<()> {
 表示调用方可以绕过本库公开声明的同进程冲突规则。安全的 `map_read_only` 和
 `map_read_write` 只接受通过有效跨进程 authority 打开的资源。
 
-### 协调式只读映射示例
+### 重复取得同一份只读映射
 
-示例映射文件的前 4096 字节，文件长度须至少为 4096 字节。
+下面的完整示例使用协调式入口。两个请求来自同一个 `LocalFile`，都映射文件的
+`[2, 7)`。返回的两个句柄引用同一份映射，因此可在丢弃第一份后继续读第二份。
+复制运行这两个示例时，按本文开头设置依赖，并额外加入 `tempfile = "3"`。
+示例用 `futures_lite` 驱动异步方法。应用可在自己的异步运行时中等待（await）这些方法。
+[依赖设置](#依赖)
 
 ```rust
-use std::path::PathBuf;
-
 use pi_async_fs::{
-    CrossProcessFileAuthority, FileAccessMode, FileIo, FileNamespace,
-    LocalFileNamespace, MmapRange, ReadMmapHandle,
+    FileAccessMode, FileIo, FileNamespace, LocalFileNamespace, MmapRange,
 };
 
-async fn open_coordinated_mapping(
-    path: PathBuf,
-) -> pi_result::Result<(CrossProcessFileAuthority, ReadMmapHandle)> {
-    let namespace = LocalFileNamespace::new();
+fn main() -> pi_result::Result<()> {
+    let directory = tempfile::tempdir().expect("建立私有目录");
+    let path = directory.path().join("reuse.bin");
+    std::fs::write(&path, b"0123456789").expect("写入示例文件");
 
-    // SAFETY: 应用必须保证所有相关进程及库外访问都遵守同一协调合同，
-    // 并且所有合作进程为该目标使用同一物理协调位置。
-    let authority = unsafe {
-        namespace.establish_cross_process_authority(&path)
-    }
-    .await?;
+    futures_lite::future::block_on(async {
+        let namespace = LocalFileNamespace::new();
+        // SAFETY: 此示例独占文件和协调位置，授权后所有访问都经过同一协调域。
+        let authority = unsafe { namespace.establish_cross_process_authority(&path) }.await?;
+        let file = namespace
+            .open_with_cross_process_authority(&authority, FileAccessMode::ReadMmap)
+            .await?;
+        let range = || MmapRange::new(2, 7).expect("非空范围");
+        let first = file.map_read_only(range()).await?;
+        let repeated = file.map_read_only(range()).await?;
+        assert_eq!(first.as_bytes().as_ptr(), repeated.as_bytes().as_ptr());
 
-    let file = namespace
-        .open_with_cross_process_authority(&authority, FileAccessMode::ReadMmap)
-        .await?;
-    let range = || MmapRange::new(0, 4096).expect("固定范围非空且方向正确");
-    let first = file.map_read_only(range()).await?;
-    let mapping = file.map_read_only(range()).await?;
-    drop(first);
-    let _header = mapping.as_bytes().get(8..16);
-
-    Ok((authority, mapping))
+        drop(first);
+        assert_eq!(repeated.as_bytes(), b"23456");
+        // 下标 1..3 相对于映射起点 2，所以读取文件的 [3, 5)。
+        assert_eq!(repeated.as_bytes().get(1..3), Some(&b"34"[..]));
+        drop(repeated);
+        Ok(())
+    })
 }
 ```
+
+`map_read_only_uncoordinated` 也提供精确复用，调用方须持续满足该入口的安全前提。
+如果手里已有句柄，可以直接用 `clone()` 取得另一份持有者。追加期间可以克隆或取得这份
+既有映射。另一次文件打开得到独立的 `LocalFile`，它请求相同端点时仍会收到冲突。
+
+### 同起点增长并建立独立只读映射
+
+下面的示例依次建立 `[0, 10)`、`[0, 100)` 和 `[0, 1000)`。每个视图都从文件的
+偏移 0 开始，但长度固定为各自请求的范围，释放其中一个不会使其它视图失效。
+
+```rust
+use pi_async_fs::{
+    FileAccessMode, FileIo, FileNamespace, LocalFileNamespace, MmapRange,
+};
+
+fn main() -> pi_result::Result<()> {
+    let directory = tempfile::tempdir().expect("建立私有目录");
+    let path = directory.path().join("growing.bin");
+    let bytes = b"0123456789".repeat(110);
+    std::fs::write(&path, &bytes).expect("写入 1100 字节");
+
+    futures_lite::future::block_on(async {
+        let namespace = LocalFileNamespace::new();
+        let file = namespace.open(&path, FileAccessMode::ReadMmap).await?;
+        let map = |end| {
+            let range = MmapRange::new(0, end).expect("非空范围");
+            // SAFETY: 示例独占临时目录，建图、读取和释放期间都没有库外访问。
+            unsafe { file.map_read_only_uncoordinated(range) }
+        };
+
+        let short = map(10).await?;
+        let medium = map(100).await?;
+        let long = map(1000).await?;
+        assert_ne!(short.as_bytes().as_ptr(), medium.as_bytes().as_ptr());
+        assert_ne!(medium.as_bytes().as_ptr(), long.as_bytes().as_ptr());
+        assert_eq!(short.as_bytes(), &bytes[..10]);
+        assert_eq!(long.as_bytes(), &bytes[..1000]);
+
+        let short_again = map(10).await?;
+        assert_eq!(short_again.as_bytes().as_ptr(), short.as_bytes().as_ptr());
+        let error = map(50).await.expect_err("[0, 50) 尚无可复用的精确映射");
+        assert_eq!(error.current_context(), &pi_result::ErrorKind::Conflict);
+
+        drop(long);
+        drop(medium);
+        assert_eq!(short.as_bytes(), &bytes[..10]);
+        assert_eq!(short_again.as_bytes(), &bytes[..10]);
+        Ok(())
+    })
+}
+```
+
+通过有效跨进程授权打开文件后，`map_read_only` 也支持上述增长。同一协调域内的其它
+合作进程仍无法建立相交映射。应用应按顺序等待（await）同起点的增长请求。增长建图
+进行中，新增长请求会立即冲突。建图失败或取消等待时，已取得的其它句柄仍可使用。
+
+| 文件当前存在的映射 | 新请求 | 结果 |
+| --- | --- | --- |
+| 只读 `[0, 10)` | 同进程、同文件只读 `[0, 100)` | 建立独立映射 |
+| 只读 `[0, 100)` | 只读 `[0, 10)`，无可复用的精确映射 | `Conflict` |
+| 只读 `[0, 10)` | `[5, 6)`、`[3, 10)`、`[7, 11)` 或 `[9, 13)` | `Conflict` |
+| 只读 `[0, 10)` 和任意权限的 `[20, 30)` | 只读 `[0, 21)` | `Conflict`，增长越过了另一个范围 |
+| 已有映射或新请求的一侧可写 | 任意相交范围 | `Conflict` |
+
+每次增长都要满足建立时的文件长度要求。可以先完成严格尾部追加，再创建更大的视图。
+追加执行期间只可重取已存在的精确映射。丢弃最大的映射后，下次增长以仍存活的最大终点
+为准。持有多个增长范围会占用多个系统映射及地址空间，用完即可逐个丢弃。
 
 `ReadMmapHandle::range()` 返回文件中的逻辑范围，`len()` 返回该范围的字节数。
 `as_bytes()` 或 `AsRef<[u8]>` 可借用整段只读字节。需要子范围时，用切片（slice）
@@ -928,8 +1001,9 @@ async fn open_coordinated_mapping(
 - `as_bytes()`、`as_bytes_mut()` 及其派生切片只在对应句柄的合法借用期间有效。
   不得保存裸地址，在句柄释放后继续访问，或用其它接口自行解除映射。
 - 最后持有者释放前，该映射仍占用范围，并继续参与同文件的操作互斥。原文件
-  资源可重复取得完全相同的已建立只读映射。对相交范围建立新映射、普通读取、
-  覆盖和截断仍会冲突。安全删除还受其它活动文件资源约束。
+  资源可重复取得完全相同的已建立只读映射。同起点的只读增长须满足上述条件。
+  不满足该条件的相交新建、普通读取、覆盖和截断仍会冲突。安全删除还受其它活动文件
+  资源约束。
 - `Drop` 不隐式刷新，不提供刷新成功或失败的结果，也不撤销已发生的修改。
   若业务需要确认映射修改完成同步，应先等待 `ReadWriteMmapHandle::flush()`
   成功，再丢弃句柄；`FileIo::flush` 不替代这一步。
@@ -1188,7 +1262,7 @@ namespace 冲突。它们仍是内存安全的 Rust API，但调用方必须自�
 文件独占表示：在共同协议内，同一真实文件只能由一个独占所有者及其显式派生
 资源持有。它与“该资源只能追加、读取或映射”等访问角色是两件事。可以把
 所有者理解为一份不可转借的整体使用资格，派生文件则是明确用途的独立通道；
-拿到整体资格不意味着可以用追加通道截断文件，也不意味着可以建立相交映射。
+独占文件的派生资源仍受各操作角色和映射范围规则约束。
 
 ### 前置条件与仲裁
 
@@ -1225,8 +1299,8 @@ namespace 冲突。它们仍是内存安全的 Rust API，但调用方必须自�
 指向同一真实对象，不能拿旧所有者操作同名重建的新文件。原内容授权的名称绑定
 仍须满足，独占不自动把任意硬链接变为合法内容授权入口。
 
-派生资源遵守同一套映射规则。独立建立的映射范围不得相交；同一个派生资源
-可重复取得已建立的相同只读映射。映射与普通读取、覆盖、截断和安全删除冲突，
+派生资源遵守同一套映射规则，包括精确复用和同起点的只读增长。
+映射与普通读取、覆盖、截断和安全删除冲突，
 可以与严格追加及文件刷新并存。同文件映射不能成为该文件追加的源。仅有独占
 不授予协调式安全映射资格。未经内容授权时，调用方承担外部前提后才能调用
 `unsafe` 映射入口。
@@ -1399,7 +1473,8 @@ fn configure_capacity() -> pi_result::Result<()> {
 | 正在执行的追加与新映射建立 | 不能同时进入 |
 | 多个不相交映射 | 可以并存 |
 | 同一资源重复取得已建立的相同只读映射 | 可以共享同一映射，包括追加期间 |
-| 建立相交映射 | 拒绝，不区分权限 |
+| 同进程内同一文件、同起点的只读范围严格增长 | 可以独立建立映射，须避开其它范围，追加期间拒绝 |
+| 建立其它相交映射 | 拒绝 |
 | 活动映射与普通读取、覆盖、截断或安全删除 | 拒绝 |
 | 只读/可写映射与普通文件刷新 | 可以并存，无需释放映射；映射写后也允许调用文件刷新 |
 | 独立资源上的追加、读取、元信息与普通文件刷新 | 不因刷新自动互斥；其它已有冲突规则仍生效 |

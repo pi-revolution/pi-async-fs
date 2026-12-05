@@ -1,6 +1,6 @@
 [package]
 name = "pi_async_fs"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2021"
 license = "MIT"
 description = "Runtime-agnostic asynchronous filesystem contracts for local and remote storage"
