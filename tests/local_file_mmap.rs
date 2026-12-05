@@ -101,8 +101,8 @@ fn test_local_read_only_mmap_exposes_exact_unaligned_range_and_clone_lifetime() 
     assert_eq!(&buffer, b"3456");
 }
 
-// 验证只读映射句柄及其派生子切片不能作为同一文件 append 的来源：失败返回
-// 原对象／引用、Exact(0) 且文件不变，防止自相干写源。
+// 验证重复取得的只读映射句柄及其派生子切片不能作为同一文件追加的来源。
+// 失败时必须返回原句柄引用或原切片，且追加进度为 Exact(0)，文件内容不变。
 #[test]
 fn test_local_read_only_mmap_view_is_rejected_as_same_file_append_source() {
     let temporary_directory = tempfile::tempdir().expect("应能建立真实临时目录");
@@ -118,19 +118,17 @@ fn test_local_read_only_mmap_view_is_rejected_as_same_file_append_source() {
     )
     .expect("同文件追加资源应能独立打开");
 
-    // 测试期间不存在本库协调域之外的文件参与者。
-    let handle = unsafe {
-        block_on(mmap_resource.map_read_only_uncoordinated(
-            MmapRange::new(2, 7).expect("测试范围应有效"),
-        ))
-    }
-    .expect("只读映射应能建立");
+    let original = map_read_only_in_isolated_test(&mmap_resource, 2, 7)
+        .expect("只读映射应能建立");
+    let handle = map_read_only_in_isolated_test(&mmap_resource, 2, 7)
+        .expect("应能再次取得同一只读映射");
+    drop(original);
 
     let failure = block_on(append_resource.append(&handle))
         .expect_err("同文件映射及其借用视图不得作为追加源");
     let (error, returned, progress) = failure.into_parts();
     assert_eq!(error.current_context(), &ErrorKind::Conflict);
-    assert_eq!(returned.as_bytes().as_ptr(), handle.as_bytes().as_ptr());
+    assert!(std::ptr::eq(returned, &handle));
     assert_eq!(progress, TransferProgress::Exact { bytes: 0 });
     assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
 
@@ -139,13 +137,13 @@ fn test_local_read_only_mmap_view_is_rejected_as_same_file_append_source() {
         .expect_err("同文件映射派生的普通子切片也必须被拒绝");
     let (error, returned, progress) = failure.into_parts();
     assert_eq!(error.current_context(), &ErrorKind::Conflict);
-    assert_eq!(returned.as_ptr(), mapped_subslice.as_ptr());
+    assert!(std::ptr::eq(returned, mapped_subslice));
     assert_eq!(progress, TransferProgress::Exact { bytes: 0 });
     assert_eq!(std::fs::read(&path).unwrap(), b"0123456789");
 }
 
-// 验证相接半开范围 `[0,2)`、`[2,7)`、`[7,10)` 可并存，四类相交范围均
-// 冲突；任一只读克隆存活时登记持续，最后释放后原范围可重建。
+// 验证相接半开范围可并存，独立文件资源的任意相交仍冲突。同一个资源可再次
+// 取得相同只读视图，第二个返回的句柄独立保有唯一的范围登记。
 #[test]
 fn test_local_read_only_mmap_accepts_touching_ranges_and_rejects_overlap() {
     let temporary_directory = tempfile::tempdir().expect("应能建立真实临时目录");
@@ -182,17 +180,25 @@ fn test_local_read_only_mmap_accepts_touching_ranges_and_rejects_overlap() {
         };
         assert_eq!(error.current_context(), &ErrorKind::Conflict);
     }
+    for (start, end_exclusive) in [(2, 6), (3, 7), (1, 8)] {
+        let error = map_read_only_in_isolated_test(&first_resource, start, end_exclusive)
+            .expect_err("同一资源的相交范围也必须同时匹配两个边界");
+        assert_eq!(error.current_context(), &ErrorKind::Conflict);
+    }
 
-    let clone = middle.clone();
+    let repeated = map_read_only_in_isolated_test(&first_resource, 2, 7)
+        .expect("同一文件资源应能再次取得完全相同的已建只读视图");
+    assert_eq!(repeated.as_bytes().as_ptr(), middle.as_bytes().as_ptr());
     drop(middle);
-    let error = match map_read_only_in_isolated_test(&first_resource, 2, 7) {
+    assert_eq!(repeated.as_bytes(), b"23456");
+    let error = match map_read_only_in_isolated_test(&second_resource, 2, 7) {
         Err(error) => error,
-        Ok(_) => panic!("任一克隆存活时原范围仍必须保持登记"),
+        Ok(_) => panic!("重复取得的句柄仍须阻止另一个文件资源映射原范围"),
     };
     assert_eq!(error.current_context(), &ErrorKind::Conflict);
-    drop(clone);
+    drop(repeated);
     let replacement = map_read_only_in_isolated_test(&first_resource, 2, 7)
-        .expect("最后一个克隆释放后相同范围应可重新映射");
+        .expect("最后一个句柄释放后相同范围应可重新映射");
     assert_eq!(replacement.as_bytes(), b"23456");
 }
 

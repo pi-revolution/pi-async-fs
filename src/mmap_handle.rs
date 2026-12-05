@@ -39,7 +39,7 @@ use core::future::Future;
 use core::marker::PhantomData;
 use core::pin::Pin;
 use core::task::{Context, Poll};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use pi_result::{InteropResultExt, RawResult};
 
@@ -119,6 +119,15 @@ struct ReadMmapState {
     cleanup: MappingCleanup,
 }
 
+// 范围登记通过弱引用重取已建立的只读映射，最后一个拥有者仍决定解除映射的时点。
+pub(crate) struct WeakReadMmapHandle(Weak<ReadMmapState>);
+
+impl WeakReadMmapHandle {
+    pub(crate) fn upgrade(&self) -> Option<ReadMmapHandle> {
+        self.0.upgrade().map(|state| ReadMmapHandle { state })
+    }
+}
+
 // 可并发共享的只读文件内存映射句柄。
 //
 // # 克隆与“单一映射”
@@ -129,9 +138,8 @@ struct ReadMmapState {
 // 数据复制，但并非字面上的零 CPU 成本，因为线程安全引用计数需要一次
 // 原子操作。
 //
-// 丢弃任意一个非末尾克隆只释放该凭证。只有最后一个克隆被丢弃时，内部
-// 最后一个共享内部状态才解除底层虚拟地址映射、释放平台资源，并在最后释放
-// 范围租约。操作系统页缓存和脏页的物理回收时机不属于该保证。
+// 克隆以及重复取得原映射都共享内部状态。最后一个持有者释放时，该状态先
+// 解除底层虚拟地址映射，再释放平台资源及范围租约。文件页缓存由系统管理。
 //
 // # 线程能力
 //
@@ -147,10 +155,10 @@ struct ReadMmapState {
 /// 可并发共享的只读文件内存映射句柄。
 ///
 /// 本类型没有公开构造器。它表示一个已经获准的非空逻辑范围，可低成本克隆、
-/// `Send + Sync`，但不实现 `Copy`。所有克隆共享同一逻辑映射；最后一个克隆
-/// 被丢弃时自动释放相关资源。句柄只提供受生命周期约束的只读字节视图，不
-/// 公开裸地址或可与句柄分离的访问能力。既有映射可与独立严格追加及普通文件
-/// 刷新并存，但不会因文件增长而扩大范围。
+/// `Send + Sync`，但不实现 `Copy`。所有克隆和同一文件资源对该范围的重复
+/// 获取都共享同一映射；最后一个持有者被丢弃时自动释放相关资源。只读字节
+/// 视图的生命周期由句柄的借用限制。既有映射可与独立严格追加及普通文件
+/// 刷新并存，范围在建立时确定。
 pub struct ReadMmapHandle {
     state: Arc<ReadMmapState>,
 }
@@ -169,6 +177,10 @@ impl ReadMmapHandle {
                 cleanup: MappingCleanup::new(release),
             }),
         }
+    }
+
+    pub(crate) fn downgrade(&self) -> WeakReadMmapHandle {
+        WeakReadMmapHandle(Arc::downgrade(&self.state))
     }
 
     // 返回本映射实例覆盖的原始文件逻辑范围。
@@ -205,7 +217,7 @@ impl ReadMmapHandle {
     // 返回切片从公开 [`Self::range`] 的 `start` 对应字节开始，长度恰好为
     // [`Self::len`]；后端为了页对齐而额外映射的字节绝不进入该视图。切片
     // 生命周期不超过本次 `&self` 借用，因而只要任意视图存活，最后一个
-    // 句柄克隆就不能被安全 Rust 丢弃或解除映射。
+    // 拥有者就不能被安全 Rust 丢弃或解除映射。
     //
     // 该方法只建立借用，不复制字节、不分配、不执行系统调用，也不推进任何
     // 文件游标。它不提供内容快照或跨进程一致性保证：其它进程修改、替换或

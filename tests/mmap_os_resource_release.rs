@@ -742,6 +742,95 @@ fn test_read_only_mmap_clones_keep_native_view_until_last_cross_thread_owner_dro
     println!("MMR-A03 before={baseline:?} shared_live={original_live:?} after={released:?}");
 }
 
+/// 两种只读入口均以真实排队追加验证精确复用。两个线程重复获取后仍只存在原视图，
+/// 最后一个句柄释放才归还系统资源。同一时点建立不相交新映射仍被拒绝。
+#[test]
+fn test_exact_read_only_mmap_reuses_native_view_during_append() {
+    let test_name = "test_exact_read_only_mmap_reuses_native_view_during_append";
+    if !enter_isolated_scenario(test_name) { return; }
+    let temporary = tempfile::tempdir().unwrap();
+    let namespace = LocalFileNamespace::new();
+    for coordinated in [false, true] {
+        let name = if coordinated { "shared-coordinated" } else { "shared-ordinary" };
+        let path = temporary.path().join(name);
+        std::fs::write(&path, b"0123456789").unwrap();
+        let target = platform::Target::new(&path);
+        let authority = if coordinated {
+            // SAFETY: 夹具独占该文件路径；建立授权后全部操作通过同一协调域。
+            Some(unsafe { block_on(namespace.establish_cross_process_authority(&path)) }.unwrap())
+        } else {
+            None
+        };
+        let open = |mode| match &authority {
+            Some(authority) => block_on(namespace.open_with_cross_process_authority(authority, mode)).unwrap(),
+            None => block_on(namespace.open(&path, mode)).unwrap(),
+        };
+        let mapper = open(FileAccessMode::ReadMmap);
+        let reader = open(FileAccessMode::Read);
+        let mut appender = open(FileAccessMode::Append);
+        let request = |start, end| {
+            let mapper = &mapper;
+            async move {
+                let range = MmapRange::new(start, end).unwrap();
+                if coordinated {
+                    mapper.map_read_only(range).await
+                } else {
+                    // SAFETY: 夹具独占文件，内容变更仅经本库严格尾部追加。
+                    unsafe { mapper.map_read_only_uncoordinated(range).await }
+                }
+            }
+        };
+        block_on(appender.append(b"+".to_vec())).unwrap();
+        drop(block_on(request(2, 7)).unwrap());
+        let baseline = target.snapshot();
+        let original = block_on(request(2, 7)).unwrap();
+        let witness = ViewWitness::new(original.as_bytes(), 2);
+        let original_live = target.snapshot();
+        witness.assert_live(&original_live);
+
+        // 唯一真实阻塞线程正被占用，追加已经取得进程内许可但无法完成。
+        let (release, worker) = occupy_only_worker();
+        let mut append = std::pin::pin!(appender.append(b"tail".to_vec()));
+        assert!(block_on(future::poll_once(append.as_mut())).is_none());
+        let barrier = std::sync::Barrier::new(2);
+        let repeat = || {
+            barrier.wait();
+            block_on(future::poll_once(request(2, 7)))
+        };
+        let (first, last) = std::thread::scope(|scope| {
+            let first = scope.spawn(repeat);
+            let last = scope.spawn(repeat);
+            (first.join().unwrap(), last.join().unwrap())
+        });
+        let disjoint = block_on(future::poll_once(request(7, 9)));
+        release.send(()).unwrap();
+        block_on(worker);
+        block_on(append).unwrap();
+        let first = first.expect("重复取得已建立的映射无需等待阻塞线程").unwrap();
+        let last = last.expect("另一线程也能直接取得已建立的映射").unwrap();
+        let error = disjoint.expect("冲突需立即返回").unwrap_err();
+        assert_eq!(error.current_context(), &ErrorKind::Conflict);
+        assert_eq!(first.as_bytes().as_ptr(), original.as_bytes().as_ptr());
+        assert_eq!(last.as_bytes().as_ptr(), original.as_bytes().as_ptr());
+        let shared_live = target.snapshot();
+        witness.assert_live(&shared_live);
+        assert_eq!(shared_live.views.len(), original_live.views.len());
+        assert_eq!(shared_live.file_resources, original_live.file_resources);
+        assert_eq!(shared_live.process_resources, original_live.process_resources);
+
+        drop(original);
+        drop(first);
+        assert_eq!(last.as_bytes(), b"23456");
+        witness.assert_live(&target.snapshot());
+        assert_content_read_conflicts(&reader);
+        drop(last);
+        let released = target.snapshot();
+        witness.assert_released(&released);
+        released.assert_empty_at_baseline(&baseline);
+        wait_for_content_read(&reader, b"0123456789+tail");
+    }
+}
+
 /// MMR-A02：同文件三个不相交逻辑范围以混合权限并存；逐个 Drop 只释放自己
 /// 的完整原生区间，其它实例仍可访问且仍保护普通读取，不以全部同时 Drop 掩盖错误。
 #[test]
@@ -1047,6 +1136,11 @@ fn test_cancelled_mapping_creation_cleans_undelivered_result_and_native_resource
         let mut context = Context::from_waker(&waker);
         let mut future = Box::pin(create());
         assert!(matches!(future.as_mut().poll(&mut context), Poll::Pending));
+        if !writable {
+            let repeated = block_on(future::poll_once(create()))
+                .expect("映射尚在建立时重复请求必须立即返回");
+            assert_eq!(repeated.unwrap_err().current_context(), &ErrorKind::Conflict);
+        }
         release_metadata.send(()).unwrap();
         block_on(metadata_worker);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1122,6 +1216,13 @@ fn test_rejected_mapping_requests_leave_no_native_view_or_file_resource_residue(
             assert_eq!(error.current_context(), &ErrorKind::Conflict);
             witness.assert_live(&target.snapshot());
             assert_eq!(mapping.as_bytes(), b"23456");
+
+            if writable || conflicting_permission {
+                let exact = map_with_mode(&mapper, 2, 7, conflicting_permission, false).unwrap_err();
+                assert_eq!(exact.current_context(), &ErrorKind::Conflict);
+                witness.assert_live(&target.snapshot());
+                assert_eq!(mapping.as_bytes(), b"23456");
+            }
         }
         drop(mapping);
         target.snapshot().assert_empty_at_baseline(&baseline);

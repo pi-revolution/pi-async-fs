@@ -279,10 +279,17 @@ fn test_helper_hold_coordinated_mapping_in_child_process() {
         assert_eq!(mapping.as_bytes(), b"ABCDE");
         return;
     }
-    let mapping = block_on(resource.map_read_only(
+    let first = block_on(resource.map_read_only(
         MmapRange::new(2, 7).expect("测试范围应有效"),
     ))
     .expect("子进程应建立活动只读映射");
+    // 子进程释放首次取得的句柄，父进程观察跨进程保护是否仍由重复取得者持有。
+    let mapping = block_on(resource.map_read_only(
+        MmapRange::new(2, 7).expect("测试范围应有效"),
+    ))
+    .expect("子进程的同一资源应能重复取得已建立的只读映射");
+    assert_eq!(mapping.as_bytes().as_ptr(), first.as_bytes().as_ptr());
+    drop(first);
     assert_eq!(mapping.as_bytes(), b"23456");
     std::fs::write(&ready, b"ready").expect("应能发布子进程就绪信号");
     wait_for_path(&release, "父进程释放信号");
@@ -449,11 +456,13 @@ fn test_cross_process_mapping_conflict_matrix_and_lifecycle_removal() {
         FileAccessMode::ReadMmap,
     ))
     .expect("父进程应能打开独立映射资源");
-    let overlap = block_on(mmap_resource.map_read_only(
-        MmapRange::new(6, 9).expect("测试范围应有效"),
-    ))
-    .expect_err("不同进程的相交半开范围必须冲突");
-    assert_eq!(overlap.current_context(), &ErrorKind::Conflict);
+    for (start, end) in [(2, 7), (6, 9)] {
+        let overlap = block_on(mmap_resource.map_read_only(
+            MmapRange::new(start, end).expect("测试范围应有效"),
+        ))
+        .expect_err("不同进程申请完全相同或部分相交的范围都必须冲突");
+        assert_eq!(overlap.current_context(), &ErrorKind::Conflict);
+    }
     let touching = block_on(mmap_resource.map_read_only(
         MmapRange::new(7, 10).expect("测试范围应有效"),
     ))
